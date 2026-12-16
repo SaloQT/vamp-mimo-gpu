@@ -8,7 +8,7 @@ version = "0.2.0"
 description = "Cross-vendor GPU 5G/6G PHY accelerator (OFDM DMRS ChEst, Soft-Output MIMO VAMP/EP/MMSE, LDPC BP) on Vulkan, Metal, and DX12 with zero CUDA lock-in."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "AGPL-3.0-or-later" }
+license = { text = "LGPL-3.0-or-later" }
 authors = [{ name = "SaloQT" }]
 keywords = [
     "5g",

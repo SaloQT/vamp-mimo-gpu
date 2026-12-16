@@ -272,4 +272,6 @@ cargo run --release -- compare --channels 1024 --syms-per-ch 14
 
 ## License & Commercial Support
 
-Dual-licensed under **GNU AGPL-3.0** (`LICENSE`) for open-source and academic use, with **Pro Lab/Team licenses ($49/mo or $499/yr)** and **custom Vulkan/Metal/ROCm/CUDA GPU PHY offload engineering ($5k-$15k/block, $20k-$60k/pipeline)** available for proprietary products (see [`COMMERCIAL.md`](COMMERCIAL.md)).
+- **Library (`libvamp_mimo_gpu` / Rust + WGSL source):** Dual-licensed under **GNU LGPL-3.0-or-later** ([`LICENSE`](LICENSE) / [`COPYING`](COPYING)) for open-source, academic, and dynamic shared-library (`dlopen` / `.so` / `.dll` / `.dylib`) integration (compatible with OpenAirInterface, srsRAN, and GNU Radio), alongside commercial licenses for static linking or proprietary modifications.
+- **C ABI Header ([`include/vamp_mimo_gpu.h`](include/vamp_mimo_gpu.h)):** Permissively licensed under **`MIT OR Apache-2.0 OR LGPL-3.0-or-later`**.
+- **Commercial Support & Custom GPU Offload:** Pro Lab/Team licenses (`$49/mo` or `$499/yr`) and fixed-scope **custom Vulkan/Metal/ROCm/CUDA GPU PHY offload engineering (`$5k-$15k/block`, `$20k-$60k/pipeline`)** are available (see [`COMMERCIAL.md`](COMMERCIAL.md)).

@@ -1,4 +1,16 @@
-/* Clean-room cross-vendor GPU MIMO detector C ABI (Vulkan / DX12 / Metal). */
+/*
+ * SPDX-License-Identifier: MIT OR Apache-2.0 OR LGPL-3.0-or-later
+ *
+ * Clean-room cross-vendor GPU 5G NR PHY C ABI header (Vulkan / DX12 / Metal).
+ *
+ * This C ABI header is permissively dual-licensed under MIT, Apache-2.0, or
+ * LGPL-3.0-or-later so external projects (including OpenAirInterface, srsRAN,
+ * GNU Radio, and proprietary C/C++ stacks via dynamic shared-library loading
+ * or dlopen) may freely include it and dynamically link against libvamp_mimo_gpu.
+ *
+ * The library implementation itself is dual-licensed under GNU LGPL-3.0-or-later
+ * (see LICENSE and COPYING) and commercial licenses (see COMMERCIAL.md).
+ */
 #ifndef VAMP_MIMO_GPU_H
 #define VAMP_MIMO_GPU_H
 

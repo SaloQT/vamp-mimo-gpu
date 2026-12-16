@@ -8,8 +8,8 @@
 
 | Tier | Price | What You Get |
 |---|---:|---|
-| **Open Source (AGPL-3.0)** | Free | Full Rust + WGSL source, CLI benchmarks, Python/Sionna/GNU Radio bindings for open-source & academic research under `LICENSE`. |
-| **Pro Lab / Commercial Seat** | **$49 / mo** or **$499 / yr** per seat | Commercial closed-source license (no AGPL copyleft obligations) for the end-to-end cross-vendor GPU 5G PHY engine (OFDM DMRS ChEst + Soft MIMO + LDPC BP + Sionna & GNU Radio blocks), prebuilt native binaries (Windows/Linux/macOS), and priority bug/integration support. |
+| **Open Source (LGPL-3.0-or-later)** | Free | Full Rust + WGSL source, dynamic shared-library (`dlopen` / `.so` / `.dll`) linking for OAI / srsRAN / GNU Radio, permissive `MIT OR Apache-2.0 OR LGPL-3.0-or-later` C ABI header (`include/vamp_mimo_gpu.h`), CLI benchmarks, and Python/Sionna bindings under `LICENSE`. |
+| **Pro Lab / Commercial Seat** | **$49 / mo** or **$499 / yr** per seat | Commercial closed-source license (static linking, proprietary shader/library modifications without LGPL obligations) for the end-to-end cross-vendor GPU 5G PHY engine (OFDM DMRS ChEst + Soft MIMO + 35.5 Gbps JIT 5G NR QC-LDPC + Sionna & GNU Radio blocks), prebuilt native binaries (Windows/Linux/macOS), and priority bug/integration support. |
 | **Team / Site License** | **$2,400 / yr** (up to 10 seats) | Organization-wide commercial license, CI/wheel builds for your target OS + GPU fleet (AMD Radeon/Instinct, Apple M-series, Intel, NVIDIA), and direct engineering Slack/email channel. |
 | **Custom GPU Block Offload** | **$5,000 - $15,000** fixed scope | One production-grade custom GPU DSP/PHY block (Vulkan/WGSL, Metal, ROCm/HIP, or CUDA) + C ABI + Python/GNU Radio/srsRAN/OAI wrapper + bit-exact CPU reference & hardware benchmark report. |
 | **Full GPU PHY Pipeline Offload** | **$20,000 - $60,000** fixed scope | End-to-end GPU-resident TX/RX baseband pipeline with persistent VRAM ring buffers, real-time SDR/USRP/DPDK streaming, custom waveform/FEC kernels, and hardware-in-the-loop latency certification. |
