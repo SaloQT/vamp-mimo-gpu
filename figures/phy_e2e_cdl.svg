@@ -107,22 +107,22 @@
 <rect x="674" y="256" width="464" height="18" rx="4" fill="#1e293b"/>
 <rect x="674" y="256" width="400.4" height="18" rx="4" fill="#14b8a6"/>
 <text x="1084.4" y="269" fill="#14b8a6" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">1338.6x</text>
-<text x="674" y="304" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="12.3" font-weight="600">16x16 16-QAM MIMO vs Sionna EP(10)</text>
-<text x="1224" y="304" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.8">2.3 ms wall Slot-VAMP vs 321 ms</text>
+<text x="674" y="304" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="12.3" font-weight="600">16x16 Cholesky-EP vs Sionna EP(10)</text>
+<text x="1224" y="304" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.8">1.55 ms wall (0.79 ms GPU) vs 311 ms</text>
 <rect x="674" y="312" width="464" height="18" rx="4" fill="#1e293b"/>
-<rect x="674" y="312" width="273.8" height="18" rx="4" fill="#a78bfa"/>
-<text x="957.8" y="325" fill="#a78bfa" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">137.5x</text>
-<text x="674" y="360" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="12.3" font-weight="600">16x16 Cholesky-EP vs Sionna EP(10)</text>
-<text x="1224" y="360" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.8">7.8 ms wall Block-Inv EP vs 353 ms</text>
+<rect x="674" y="312" width="294.8" height="18" rx="4" fill="#a78bfa"/>
+<text x="978.8" y="325" fill="#a78bfa" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">200.5x</text>
+<text x="674" y="360" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="12.3" font-weight="600">32x16 64-QAM EP vs Sionna EP(10)</text>
+<text x="1224" y="360" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.8">3.04 ms wall (0.88 ms GPU) vs 442 ms</text>
 <rect x="674" y="368" width="464" height="18" rx="4" fill="#1e293b"/>
-<rect x="674" y="368" width="212.1" height="18" rx="4" fill="#34d399"/>
-<text x="896.1" y="381" fill="#34d399" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">45.3x</text>
+<rect x="674" y="368" width="277.0" height="18" rx="4" fill="#34d399"/>
+<text x="961.0" y="381" fill="#34d399" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">145.6x</text>
 <text x="674" y="416" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="12.3" font-weight="600">Fused E2E PHY vs 32-Thread Rust CPU</text>
-<text x="1224" y="416" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.8">7.6 ms GPU vs 208 ms (9950X 32t)</text>
+<text x="1224" y="416" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.8">4.39 ms EP / 7.38 ms VAMP vs 204 ms</text>
 <rect x="674" y="424" width="464" height="18" rx="4" fill="#1e293b"/>
-<rect x="674" y="424" width="184.3" height="18" rx="4" fill="#f59e0b"/>
-<text x="868.3" y="437" fill="#f59e0b" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">27.5x</text>
+<rect x="674" y="424" width="184.5" height="18" rx="4" fill="#f59e0b"/>
+<text x="868.5" y="437" fill="#f59e0b" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">27.6x</text>
 <rect x="674" y="476" width="554" height="38" rx="7" fill="#0b1120" stroke="#334155" stroke-width="1"/>
-<text x="686" y="492" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="10.8" font-weight="600">JIT 5G NR QC-LDPC: up to 56.3 Gbps (BG2) / 35.4 Gbps (BG1) | 11.2 Gbps PCIe wall</text>
-<text x="686" y="507" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.3">237.0 Mbps/CU (+9.8%/CU vs RTX 4090 CUDA) | Single-slot 1-32 CBs: 23-180 us GPU (107-315 us wall)</text>
+<text x="686" y="492" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="10.8" font-weight="600">5G NR LDPC: 56.3 Gbps (BG2) / 35.4 Gbps (BG1) | Register-JIT EP: 537 Mbps E2E CDL-C</text>
+<text x="686" y="507" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.3">LDPC 237.0 Mbps/CU (+9.8%/CU vs RTX 4090) | EP 12x-14x faster (beats linear MMSE up to 64x32)</text>
 </svg>

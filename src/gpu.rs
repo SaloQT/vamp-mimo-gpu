@@ -464,6 +464,13 @@ fn ldpc_graph_hash(graph: &LdpcGraphCsr) -> u64 {
     h
 }
 
+#[derive(Default)]
+struct EpJitCache {
+    n16: Option<wgpu::ComputePipeline>,
+    n32: Option<wgpu::ComputePipeline>,
+    n64: Option<wgpu::ComputePipeline>,
+}
+
 /// Persistent GPU compute pipelines compiled once at startup.
 pub struct GpuMimoEngine {
     device: wgpu::Device,
@@ -485,7 +492,10 @@ pub struct GpuMimoEngine {
     slot_vamp_pipeline: wgpu::ComputePipeline,
     slot_mmse_pipeline: wgpu::ComputePipeline,
     ep_fast32_pipeline: wgpu::ComputePipeline,
+    ep_fast32_sg_pipeline: Option<wgpu::ComputePipeline>,
     ep_pipeline: wgpu::ComputePipeline,
+    has_wave32_subgroups: bool,
+    ep_jit_cache: Mutex<EpJitCache>,
     ldpc_fast640_pipeline: wgpu::ComputePipeline,
     ldpc_lds_pipeline: wgpu::ComputePipeline,
     ldpc_global_pipeline: wgpu::ComputePipeline,
@@ -792,6 +802,18 @@ impl GpuMimoEngine {
         let slot_mmse_pipeline = mk_pipe("slot_mmse_detect", &slot_vamp_shader, "slot_mmse_detect");
         let ep_fast32_pipeline = mk_pipe("ep_detect_fast32", &ep_fast32_shader, "ep_detect_fast32");
         let ep_pipeline = mk_pipe("ep_detect", &ep_shader, "ep_detect");
+        let has_wave32_subgroups = has_subgroups && adapter_info.subgroup_min_size >= 32;
+        let ep_fast32_sg_pipeline = if has_wave32_subgroups {
+            let s = compile_wgsl(
+                &device,
+                "ep_fast32_sg.wgsl",
+                include_str!("../shaders/ep_fast32_sg.wgsl"),
+            )
+            .await?;
+            Some(mk_pipe("ep_detect_fast32_sg", &s, "ep_detect_fast32_sg"))
+        } else {
+            None
+        };
         let ldpc_fast640_pipeline =
             mk_pipe("ldpc_bp_fast640", &ldpc_fast640_shader, "ldpc_bp_fast640");
         let ldpc_lds_pipeline = mk_pipe("ldpc_bp_lds", &ldpc_shader, "ldpc_bp_lds");
@@ -884,7 +906,10 @@ impl GpuMimoEngine {
             slot_vamp_pipeline,
             slot_mmse_pipeline,
             ep_fast32_pipeline,
+            ep_fast32_sg_pipeline,
             ep_pipeline,
+            has_wave32_subgroups,
+            ep_jit_cache: Mutex::new(EpJitCache::default()),
             ldpc_fast640_pipeline,
             ldpc_lds_pipeline,
             ldpc_global_pipeline,
@@ -906,6 +931,69 @@ impl GpuMimoEngine {
             ldpc_cache: Mutex::new(LdpcBufferCache::default()),
             nr_qc_cache: Mutex::new(NrQcBufferCache::default()),
         })
+    }
+
+    fn ep_pipeline_and_wg(
+        &self,
+        n: usize,
+        num_symbols: usize,
+        syms_per_channel: usize,
+    ) -> Result<(wgpu::ComputePipeline, u32)> {
+        let mode = std::env::var("VAMP_EP_MODE").unwrap_or_default();
+        let allow_jit = mode.is_empty() || mode == "jit";
+        let allow_sg = mode != "base";
+        if allow_jit && self.has_wave32_subgroups && matches!(n, 16 | 32 | 64) {
+            let mut cache = self.ep_jit_cache.lock().unwrap();
+            let slot = match n {
+                16 => &mut cache.n16,
+                32 => &mut cache.n32,
+                64 => &mut cache.n64,
+                _ => unreachable!(),
+            };
+            if slot.is_none() {
+                let (label, entry, src) = match n {
+                    16 => (
+                        "ep_detect_jit16",
+                        "ep_detect_jit16",
+                        crate::ep_jit::gen_ep_jit_n16(),
+                    ),
+                    32 => (
+                        "ep_detect_jit32",
+                        "ep_detect_jit32",
+                        crate::ep_jit::gen_ep_jit_n32(),
+                    ),
+                    64 => (
+                        "ep_detect_jit64",
+                        "ep_detect_jit64",
+                        crate::ep_jit::gen_ep_jit_n64(),
+                    ),
+                    _ => unreachable!(),
+                };
+                let module = pollster::block_on(compile_wgsl(&self.device, label, &src))?;
+                let pipe = self
+                    .device
+                    .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        label: Some(label),
+                        layout: None,
+                        module: &module,
+                        entry_point: Some(entry),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        cache: None,
+                    });
+                *slot = Some(pipe);
+            }
+            let pipe = slot.as_ref().unwrap().clone();
+            let wg = crate::ep_jit::ep_jit_workgroup_count(n, num_symbols, syms_per_channel);
+            return Ok((pipe, wg));
+        }
+        if n <= 32 {
+            if allow_sg && let Some(p) = &self.ep_fast32_sg_pipeline {
+                return Ok((p.clone(), num_symbols as u32));
+            }
+            Ok((self.ep_fast32_pipeline.clone(), num_symbols as u32))
+        } else {
+            Ok((self.ep_pipeline.clone(), num_symbols as u32))
+        }
     }
 
     fn sync(&self) -> Result<()> {
@@ -2351,11 +2439,7 @@ impl GpuMimoEngine {
                 },
             ],
         });
-        let ep_pipe = if n <= 32 {
-            &self.ep_fast32_pipeline
-        } else {
-            &self.ep_pipeline
-        };
+        let (ep_pipe, ep_wg) = self.ep_pipeline_and_wg(n, num_symbols, syms_per_channel)?;
         let ep_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("c4_epbg"),
             layout: &ep_pipe.get_bind_group_layout(0),
@@ -2498,9 +2582,9 @@ impl GpuMimoEngine {
                 pass.set_bind_group(0, &rhs_slot_bg, &[]);
                 pass.dispatch_workgroups(num_channels as u32, 1, 1);
 
-                pass.set_pipeline(ep_pipe);
+                pass.set_pipeline(&ep_pipe);
                 pass.set_bind_group(0, &ep_bg, &[]);
-                pass.dispatch_workgroups(num_symbols as u32, 1, 1);
+                pass.dispatch_workgroups(ep_wg, 1, 1);
             }
             self.queue.submit(Some(enc.finish()));
             self.sync()?;
@@ -2948,11 +3032,7 @@ impl GpuMimoEngine {
                         },
                     ],
                 });
-                let ep_pipe = if n <= 32 {
-                    &self.ep_fast32_pipeline
-                } else {
-                    &self.ep_pipeline
-                };
+                let (ep_pipe, ep_wg) = self.ep_pipeline_and_wg(n, num_symbols, syms_per_channel)?;
                 let ep_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("ep_bg"),
                     layout: &ep_pipe.get_bind_group_layout(0),
@@ -2996,9 +3076,9 @@ impl GpuMimoEngine {
                     pass.set_bind_group(0, &rhs_slot_bg, &[]);
                     pass.dispatch_workgroups(num_channels as u32, 1, 1);
 
-                    pass.set_pipeline(ep_pipe);
+                    pass.set_pipeline(&ep_pipe);
                     pass.set_bind_group(0, &ep_bg, &[]);
-                    pass.dispatch_workgroups(num_symbols as u32, 1, 1);
+                    pass.dispatch_workgroups(ep_wg, 1, 1);
                 }
                 self.queue.submit(Some(enc.finish()));
                 self.sync()?;
@@ -5362,15 +5442,11 @@ impl GpuMimoEngine {
         } else {
             &self.slot_vamp_pipeline
         };
-        let ep_pipe = if n_real <= 32 {
-            &self.ep_fast32_pipeline
-        } else {
-            &self.ep_pipeline
-        };
+        let (ep_pipe, ep_wg) = self.ep_pipeline_and_wg(n_real, num_symbols, cfg.syms_per_slot)?;
         let slot_det_pipe = match cfg.detector {
             PhyDetectorKind::SlotMmse => slot_mmse_pipe,
             PhyDetectorKind::SlotVamp => slot_vamp_pipe,
-            PhyDetectorKind::Ep => ep_pipe,
+            PhyDetectorKind::Ep => &ep_pipe,
         };
         let slot_det_bg = if cfg.detector == PhyDetectorKind::Ep {
             self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -5609,7 +5685,7 @@ impl GpuMimoEngine {
                 pass.set_pipeline(slot_det_pipe);
                 pass.set_bind_group(0, &slot_det_bg, &[]);
                 let wg = if cfg.detector == PhyDetectorKind::Ep {
-                    num_symbols as u32
+                    ep_wg
                 } else {
                     num_channels as u32
                 };

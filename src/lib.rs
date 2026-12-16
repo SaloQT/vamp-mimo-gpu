@@ -5,6 +5,7 @@ pub mod cdl_3gpp;
 pub mod chest;
 pub mod constellation;
 pub mod cpu_ref;
+pub mod ep_jit;
 pub mod ffi;
 pub mod gpu;
 pub mod ldpc;
