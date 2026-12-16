@@ -3787,8 +3787,14 @@ impl GpuMimoEngine {
         let aligned_llr_bytes = raw_llr_bytes.len().div_ceil(4) * 4;
         let is_i8 = input_mode != 0;
 
-        let mode_env = std::env::var("VAMP_LDPC_MODE").unwrap_or_default();
-        let slot_fast_env = std::env::var("VAMP_LDPC_SLOT_FAST").unwrap_or_default();
+        static MODE_ENV: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        static SLOT_FAST_ENV: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let mode_env = MODE_ENV
+            .get_or_init(|| std::env::var("VAMP_LDPC_MODE").unwrap_or_default())
+            .as_str();
+        let slot_fast_env = SLOT_FAST_ENV
+            .get_or_init(|| std::env::var("VAMP_LDPC_SLOT_FAST").unwrap_or_default())
+            .as_str();
         let wg_needed = proto.z.next_multiple_of(32) as u32;
         let use_jit = self.info.has_shader_f16
             && wg_needed <= self.info.max_workgroup_size_x
@@ -3829,16 +3835,33 @@ impl GpuMimoEngine {
 
             let t0 = Instant::now();
             let max_lds_bytes = (self.info.max_workgroup_storage_kb as usize) * 1024;
-            let can_par2 =
-                proto.m_b_used >= 12 && (wg_needed * 2) <= self.info.max_workgroup_size_x;
-            let jit_mode = match mode_env.as_str() {
+            let can_par2_v2 = proto.z.is_multiple_of(2)
+                && proto.z >= 384
+                && (18..=32).contains(&proto.m_b_used)
+                && ((proto.z / 2).next_multiple_of(32) as u32 * 2)
+                    <= self.info.max_workgroup_size_x;
+            let can_par2 = (wg_needed * 2) <= self.info.max_workgroup_size_x
+                && (proto.m_b_used >= 12
+                    || (proto.bg == crate::nr_ldpc::NrBaseGraph::Bg1 && proto.m_b_used >= 4));
+            let jit_mode = match mode_env {
                 "pk1" => NrQcJitMode::Pk1,
                 "pk1p2" if can_par2 => NrQcJitMode::Pk1Par2,
                 "pk1p2" => NrQcJitMode::Pk1,
+                "pk1v2"
+                    if proto.z.is_multiple_of(2)
+                        && proto.z >= 64
+                        && ((proto.z / 2).next_multiple_of(32) as u32 * 2)
+                            <= self.info.max_workgroup_size_x =>
+                {
+                    NrQcJitMode::Pk1Par2Vec2
+                }
+                "pk1v2" => NrQcJitMode::Pk1,
                 "pk2" => NrQcJitMode::Pk2,
                 _ => {
                     if num_codewords <= 64 {
-                        if can_par2 {
+                        if can_par2_v2 {
+                            NrQcJitMode::Pk1Par2Vec2
+                        } else if can_par2 {
                             NrQcJitMode::Pk1Par2
                         } else {
                             NrQcJitMode::Pk1
@@ -4078,9 +4101,7 @@ impl GpuMimoEngine {
             let bg = cache.slot_jit_bind_group.as_ref().expect("slot_bg");
             let mut enc = self
                 .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("nr-qc-slot-fast"),
-                });
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
             {
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
                 pass.set_pipeline(pipe);
@@ -4216,16 +4237,33 @@ impl GpuMimoEngine {
         let workgroups: u32;
         if use_jit {
             let max_lds_bytes = (self.info.max_workgroup_storage_kb as usize) * 1024;
-            let can_par2 =
-                proto.m_b_used >= 12 && (wg_needed * 2) <= self.info.max_workgroup_size_x;
-            let jit_mode = match mode_env.as_str() {
+            let can_par2_v2 = proto.z.is_multiple_of(2)
+                && proto.z >= 384
+                && (18..=32).contains(&proto.m_b_used)
+                && ((proto.z / 2).next_multiple_of(32) as u32 * 2)
+                    <= self.info.max_workgroup_size_x;
+            let can_par2 = (wg_needed * 2) <= self.info.max_workgroup_size_x
+                && (proto.m_b_used >= 12
+                    || (proto.bg == crate::nr_ldpc::NrBaseGraph::Bg1 && proto.m_b_used >= 4));
+            let jit_mode = match mode_env {
                 "pk1" => NrQcJitMode::Pk1,
                 "pk1p2" if can_par2 => NrQcJitMode::Pk1Par2,
                 "pk1p2" => NrQcJitMode::Pk1,
+                "pk1v2"
+                    if proto.z.is_multiple_of(2)
+                        && proto.z >= 64
+                        && ((proto.z / 2).next_multiple_of(32) as u32 * 2)
+                            <= self.info.max_workgroup_size_x =>
+                {
+                    NrQcJitMode::Pk1Par2Vec2
+                }
+                "pk1v2" => NrQcJitMode::Pk1,
                 "pk2" => NrQcJitMode::Pk2,
                 _ => {
                     if num_codewords <= 64 {
-                        if can_par2 {
+                        if can_par2_v2 {
+                            NrQcJitMode::Pk1Par2Vec2
+                        } else if can_par2 {
                             NrQcJitMode::Pk1Par2
                         } else {
                             NrQcJitMode::Pk1

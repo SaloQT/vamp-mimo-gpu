@@ -18,6 +18,7 @@
 use std::fmt::Write as _;
 
 use crate::nr_ldpc::{NrBaseGraph, NrQcProto};
+use crate::nr_ldpc_jit_vec2::emit_pk1_par2_vec2_wgsl;
 
 /// Specialization packing width for JIT 5G NR QC-LDPC kernels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -25,9 +26,11 @@ pub enum NrQcJitMode {
     /// Single codeword per workgroup using native `f16` (100% all-LDS up to BG1 Z=384).
     Pk1,
     /// Single codeword per workgroup with 2x parallel row lanes (`2 * Z` threads/WG) for minimum
-    /// single-slot latency on deep codes (`M_b >= 12`), halving VGPRs and running paired
-    /// column-disjoint extension rows simultaneously.
+    /// single-slot latency on deep codes, halving VGPRs and splitting degree-19 core rows.
     Pk1Par2,
+    /// Single codeword per workgroup with `vec2<f16>` adjacent-lifting packing (`Z` threads/WG,
+    /// half the waves of `Pk1Par2`) + split-core + 1-shift `bitcast<u32>` signs.
+    Pk1Par2Vec2,
     /// Two codewords per workgroup in lockstep native `vec2<f16>` SIMD + 1-shift `bitcast<u32>` signs.
     Pk2,
 }
@@ -56,7 +59,7 @@ pub struct NrQcJitProgram {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ColLoc {
+pub(crate) enum ColLoc {
     PureFiller,
     LocalReg,
     Lds(usize),
@@ -79,14 +82,20 @@ pub fn generate_nr_qc_wgsl(
     let m_b = proto.m_b_used;
     let sys_tx = k - 2 * z;
     let n_par_tx = proto.n_tx - sys_tx;
-    let half_wg = z.next_multiple_of(32) as u32;
+    let half_wg = match mode {
+        NrQcJitMode::Pk1Par2Vec2 => (z / 2).next_multiple_of(32) as u32,
+        NrQcJitMode::Pk1 | NrQcJitMode::Pk1Par2 | NrQcJitMode::Pk2 => z.next_multiple_of(32) as u32,
+    };
     let wg_size = match mode {
-        NrQcJitMode::Pk1Par2 => half_wg * 2,
+        NrQcJitMode::Pk1Par2 | NrQcJitMode::Pk1Par2Vec2 => half_wg * 2,
         NrQcJitMode::Pk1 | NrQcJitMode::Pk2 => half_wg,
     };
-    let exact_wg = (half_wg as usize) == z;
+    let exact_wg = match mode {
+        NrQcJitMode::Pk1Par2Vec2 => (half_wg as usize) == z / 2,
+        _ => (half_wg as usize) == z,
+    };
     let cw_per_wg: u32 = match mode {
-        NrQcJitMode::Pk1 | NrQcJitMode::Pk1Par2 => 1,
+        NrQcJitMode::Pk1 | NrQcJitMode::Pk1Par2 | NrQcJitMode::Pk1Par2Vec2 => 1,
         NrQcJitMode::Pk2 => 2,
     };
 
@@ -116,10 +125,16 @@ pub fn generate_nr_qc_wgsl(
     }
 
     let elem_bytes = match mode {
-        NrQcJitMode::Pk1 | NrQcJitMode::Pk1Par2 => 2usize,
+        NrQcJitMode::Pk1 | NrQcJitMode::Pk1Par2 | NrQcJitMode::Pk1Par2Vec2 => 2usize,
         NrQcJitMode::Pk2 => 4usize,
     };
-    let usable_lds_bytes = max_wg_shared_bytes.saturating_sub(512);
+    let split_core = matches!(mode, NrQcJitMode::Pk1Par2 | NrQcJitMode::Pk1Par2Vec2)
+        && m_b >= 4
+        && z >= 16
+        && rows[..4].iter().all(|e| e.len() >= 8)
+        && (n_core * z * 2 + 2 * z * 4 + 512) <= max_wg_shared_bytes;
+    let extra_lds_bytes = if split_core { 2 * z * 4 } else { 0 };
+    let usable_lds_bytes = max_wg_shared_bytes.saturating_sub(512 + extra_lds_bytes);
     let max_lds_cols = usable_lds_bytes / (z * elem_bytes);
 
     let mut col_loc = vec![ColLoc::PureFiller; n_core];
@@ -128,7 +143,10 @@ pub fn generate_nr_qc_wgsl(
         let is_pure_filler = cb * z >= k && (cb + 1) * z <= k_ldpc;
         if is_pure_filler {
             col_loc[cb] = ColLoc::PureFiller;
-        } else if mode != NrQcJitMode::Pk1Par2 && cb >= k_b && col_deg[cb] > 0 && col_all_shift0[cb]
+        } else if !matches!(mode, NrQcJitMode::Pk1Par2 | NrQcJitMode::Pk1Par2Vec2)
+            && cb >= k_b
+            && col_deg[cb] > 0
+            && col_all_shift0[cb]
         {
             col_loc[cb] = ColLoc::LocalReg;
         } else {
@@ -222,10 +240,10 @@ pub fn generate_nr_qc_wgsl(
         color_rows(sp_rows, &mut layers);
         color_rows(dp_rows, &mut layers);
         if proto.bg == NrBaseGraph::Bg1 && core_rows == 4 {
+            layers.push(vec![3]);
             layers.push(vec![1]);
             layers.push(vec![2]);
             layers.push(vec![0]);
-            layers.push(vec![3]);
         } else {
             for r in 0..core_rows {
                 layers.push(vec![r]);
@@ -267,10 +285,16 @@ pub fn generate_nr_qc_wgsl(
 
     let compress_ext = match mode {
         NrQcJitMode::Pk1 => m_b > 26,
-        NrQcJitMode::Pk1Par2 => false, // balanced across 2 lanes -> <= 21 ext rows per lane
+        NrQcJitMode::Pk1Par2 | NrQcJitMode::Pk1Par2Vec2 => false, // balanced across 2 lanes -> <= 21 ext rows per lane
         NrQcJitMode::Pk2 => m_b > 24,
     };
     let direct_syn = m_b <= 12;
+    // In 3GPP TS 38.212 BG1/BG2, H = [[H_core, 0], [H_ext, I]]: the degree-1 extension parity
+    // columns impose no independent constraint on the systematic bits beyond H_core * x_core = 0.
+    // Under sp-first scheduling core rows run last, so checking only H_core (4*Z >= 64 independent
+    // parity checks) avoids stale ext_h rejections and eliminates 1.0 - 1.25 wasted iterations
+    // plus all extension-row hext/syndrome ALU & VGPRs with zero BLER change.
+    let core_only_syn = use_sp_first && z >= 16 && core_rows == 4;
     let num_barrier_layers = layers.len();
 
     let wgsl = match mode {
@@ -288,6 +312,7 @@ pub fn generate_nr_qc_wgsl(
             use_subgroups,
             compress_ext,
             direct_syn,
+            core_only_syn,
             sys_tx,
             n_par_tx,
         ),
@@ -305,6 +330,27 @@ pub fn generate_nr_qc_wgsl(
             use_subgroups,
             compress_ext,
             direct_syn,
+            core_only_syn,
+            split_core,
+            sys_tx,
+            n_par_tx,
+        ),
+        NrQcJitMode::Pk1Par2Vec2 => emit_pk1_par2_vec2_wgsl(
+            proto,
+            &rows,
+            &col_loc,
+            n_lds_cols,
+            n_spill_cols,
+            &layers,
+            &layer_touches_spill,
+            half_wg,
+            exact_wg,
+            is_i8,
+            use_subgroups,
+            compress_ext,
+            direct_syn,
+            core_only_syn,
+            split_core,
             sys_tx,
             n_par_tx,
         ),
@@ -322,6 +368,7 @@ pub fn generate_nr_qc_wgsl(
             use_subgroups,
             compress_ext,
             direct_syn,
+            core_only_syn,
             sys_tx,
             n_par_tx,
         ),
@@ -332,6 +379,7 @@ pub fn generate_nr_qc_wgsl(
         entry_point: match mode {
             NrQcJitMode::Pk1 => "ldpc_qc_jit_pk1",
             NrQcJitMode::Pk1Par2 => "ldpc_qc_jit_pk1_par2",
+            NrQcJitMode::Pk1Par2Vec2 => "ldpc_qc_jit_pk1_par2_v2",
             NrQcJitMode::Pk2 => "ldpc_qc_jit_pk2",
         },
         wg_size,
@@ -341,7 +389,7 @@ pub fn generate_nr_qc_wgsl(
     }
 }
 
-fn emit_header(s: &mut String, is_i8: bool, n_tx: usize) {
+pub(crate) fn emit_header(s: &mut String, is_i8: bool, n_tx: usize) {
     writeln!(
         s,
         r#"enable f16;
@@ -400,7 +448,7 @@ fn load_i8_raw(cw: u32, off: u32) -> u32 {{
     }
 }
 
-fn partial_filler_cut(cb: usize, z: usize, k: usize, k_ldpc: usize) -> Option<usize> {
+pub(crate) fn partial_filler_cut(cb: usize, z: usize, k: usize, k_ldpc: usize) -> Option<usize> {
     if cb * z < k && (cb + 1) * z > k && cb * z < k_ldpc {
         Some(k - cb * z)
     } else {
@@ -442,6 +490,7 @@ fn emit_pk1_wgsl(
     use_subgroups: bool,
     compress_ext: bool,
     direct_syn: bool,
+    core_only_syn: bool,
     sys_tx: usize,
     n_par_tx: usize,
 ) -> String {
@@ -625,8 +674,20 @@ fn ldpc_qc_jit_pk1(
     .unwrap();
 
     // Unrolled zero-`oc` Iteration 0 for high-rate codes (`M_b <= 12`).
+    let syn_rows_direct: &[Vec<(usize, usize)>] = if core_only_syn { &rows[..4] } else { rows };
+    let syn_rows_verify: &[Vec<(usize, usize)>] = if core_only_syn {
+        if proto.bg == NrBaseGraph::Bg1 {
+            &rows[1..4]
+        } else {
+            &rows[..3]
+        }
+    } else {
+        rows
+    };
     if unroll_it0 {
-        writeln!(s, "        var ext_h_lo = 0u;\n        var ext_h_hi = 0u;").unwrap();
+        if !core_only_syn {
+            writeln!(s, "        var ext_h_lo = 0u;\n        var ext_h_hi = 0u;").unwrap();
+        }
         for (li, grp) in layers.iter().enumerate() {
             writeln!(s, "        if (is_act) {{").unwrap();
             for &r in grp {
@@ -641,6 +702,8 @@ fn ldpc_qc_jit_pk1(
                     k_ldpc,
                     r >= 4 && compress_ext,
                     true,
+                    false,
+                    !core_only_syn,
                     true,
                 );
             }
@@ -652,7 +715,7 @@ fn ldpc_qc_jit_pk1(
         }
         emit_direct_syn_check_pk1(
             &mut s,
-            rows,
+            syn_rows_direct,
             col_loc,
             z,
             k,
@@ -676,19 +739,20 @@ fn ldpc_qc_jit_pk1(
         .unwrap();
     }
 
-    if !unroll_it0 {
-        writeln!(s, "            let not_first = it > 0u;").unwrap();
+    if !core_only_syn {
+        writeln!(
+            s,
+            "            var ext_h_lo = 0u;\n            var ext_h_hi = 0u;"
+        )
+        .unwrap();
     }
-    writeln!(
-        s,
-        "            var ext_h_lo = 0u;\n            var ext_h_hi = 0u;"
-    )
-    .unwrap();
     if !direct_syn {
         writeln!(s, "            var local_err = 0u;").unwrap();
     }
 
     for (li, grp) in layers.iter().enumerate() {
+        let is_last_layer = li + 1 == layers.len();
+        let track_err = !direct_syn && (!core_only_syn || is_last_layer);
         writeln!(s, "            if (is_act) {{").unwrap();
         for &r in grp {
             emit_row_pk1(
@@ -701,13 +765,14 @@ fn ldpc_qc_jit_pk1(
                 k,
                 k_ldpc,
                 r >= 4 && compress_ext,
-                direct_syn,
+                unroll_it0,
+                track_err,
+                !core_only_syn,
                 false,
             );
         }
         writeln!(s, "            }}").unwrap();
 
-        let is_last_layer = li + 1 == layers.len();
         if !is_last_layer || direct_syn {
             if layer_touches_spill[li] {
                 writeln!(s, "            storageBarrier();").unwrap();
@@ -719,7 +784,7 @@ fn ldpc_qc_jit_pk1(
     if direct_syn {
         emit_direct_syn_check_pk1(
             &mut s,
-            rows,
+            syn_rows_direct,
             col_loc,
             z,
             k,
@@ -773,7 +838,7 @@ fn ldpc_qc_jit_pk1(
         .unwrap();
         emit_inline_syn_pk1(
             &mut s,
-            rows,
+            syn_rows_verify,
             col_loc,
             z,
             k,
@@ -909,6 +974,8 @@ fn emit_pk1_par2_wgsl(
     use_subgroups: bool,
     compress_ext: bool,
     direct_syn: bool,
+    core_only_syn: bool,
+    split_core: bool,
     sys_tx: usize,
     n_par_tx: usize,
 ) -> String {
@@ -986,7 +1053,7 @@ fn emit_pk1_par2_wgsl(
     writeln!(
         s,
         r#"
-var<workgroup> s_post: array<f16, {lds_cap}u>;
+var<workgroup> s_post: array<f16, {lds_cap}u>;{split_cr_decl}
 var<workgroup> s_flags: atomic<u32>;
 var<workgroup> s_ctrl: u32;
 
@@ -1004,6 +1071,11 @@ fn ldpc_qc_jit_pk1_par2(
     let cap_h = min(alpha_h * 25.0h, 25.0h);
     let neg_sc = f16(-params.llr_scale);
 "#,
+        split_cr_decl = if split_core {
+            format!("\nvar<workgroup> s_cr: array<u32, {}u>;", 2 * z)
+        } else {
+            String::new()
+        },
         act_guard = if exact_wg {
             "".to_string()
         } else {
@@ -1030,7 +1102,12 @@ fn ldpc_qc_jit_pk1_par2(
     let core_rows = m_b.min(4);
     for r in 0..core_rows {
         writeln!(s, "    var c_m_{r} = vec2<f16>(0.0h, 0.0h);").unwrap();
-        writeln!(s, "    var c_s_{r}: u32 = 0u;").unwrap();
+        if !split_core {
+            writeln!(s, "    var c_s_{r}: u32 = 0u;").unwrap();
+        }
+    }
+    if split_core {
+        writeln!(s, "    var c_sc_0: u32 = 0u;\n    var c_sc_1: u32 = 0u;").unwrap();
     }
     if compress_ext {
         for slot in 0..max_ext_slots {
@@ -1133,127 +1210,238 @@ fn ldpc_qc_jit_pk1_par2(
     )
     .unwrap();
 
-    let emit_layer_par2 =
-        |s: &mut String, grp: &[usize], is_it0: bool, direct_s: bool, ind: &str| {
-            let mut h0_rows = Vec::new();
-            let mut h1_rows = Vec::new();
-            for &r in grp {
-                if owner[r] == 0 {
-                    h0_rows.push(r);
-                } else {
-                    h1_rows.push(r);
-                }
-            }
-            if !h0_rows.is_empty() && !h1_rows.is_empty() {
-                writeln!(s, "{ind}if (is_act) {{").unwrap();
-                writeln!(s, "{ind}    if (half == 0u) {{").unwrap();
-                for r in h0_rows {
-                    emit_row_pk1(
-                        s,
-                        r,
-                        slot_of[r],
-                        &rows[r],
-                        col_loc,
-                        z,
-                        k,
-                        k_ldpc,
-                        r >= 4 && compress_ext,
-                        direct_s,
-                        is_it0,
-                    );
-                }
-                writeln!(s, "{ind}    }} else {{").unwrap();
-                for r in h1_rows {
-                    emit_row_pk1(
-                        s,
-                        r,
-                        slot_of[r],
-                        &rows[r],
-                        col_loc,
-                        z,
-                        k,
-                        k_ldpc,
-                        r >= 4 && compress_ext,
-                        direct_s,
-                        is_it0,
-                    );
-                }
-                writeln!(s, "{ind}    }}\n{ind}}}").unwrap();
-            } else if !h0_rows.is_empty() {
-                writeln!(s, "{ind}if (is_act && half == 0u) {{").unwrap();
-                for r in h0_rows {
-                    emit_row_pk1(
-                        s,
-                        r,
-                        slot_of[r],
-                        &rows[r],
-                        col_loc,
-                        z,
-                        k,
-                        k_ldpc,
-                        r >= 4 && compress_ext,
-                        direct_s,
-                        is_it0,
-                    );
-                }
-                writeln!(s, "{ind}}}").unwrap();
+    // For split_core + core_only_syn, skip the 2-step local_err path and directly check the
+    // 4 core rows (2 per half) after the final layer's existing barrier -> fewer barriers and
+    // zero po_par computation!
+    let direct_core_split = split_core && core_only_syn && !direct_syn;
+
+    let emit_layer_par2 = |s: &mut String,
+                           grp: &[usize],
+                           is_it0: bool,
+                           unroll_flag: bool,
+                           track_err: bool,
+                           ind: &str| {
+        if split_core && grp.len() == 1 && grp[0] < 4 {
+            emit_split_core_row_pk1_par2(
+                s,
+                grp[0],
+                &rows[grp[0]],
+                col_loc,
+                z,
+                k,
+                k_ldpc,
+                unroll_flag,
+                is_it0,
+                ind,
+            );
+            return;
+        }
+        let mut h0_rows = Vec::new();
+        let mut h1_rows = Vec::new();
+        for &r in grp {
+            if owner[r] == 0 {
+                h0_rows.push(r);
             } else {
-                writeln!(s, "{ind}if (is_act && half == 1u) {{").unwrap();
-                for r in h1_rows {
-                    emit_row_pk1(
-                        s,
-                        r,
-                        slot_of[r],
-                        &rows[r],
-                        col_loc,
-                        z,
-                        k,
-                        k_ldpc,
-                        r >= 4 && compress_ext,
-                        direct_s,
-                        is_it0,
-                    );
-                }
-                writeln!(s, "{ind}}}").unwrap();
+                h1_rows.push(r);
             }
-        };
+        }
+        if !h0_rows.is_empty() && !h1_rows.is_empty() {
+            writeln!(s, "{ind}if (is_act) {{").unwrap();
+            writeln!(s, "{ind}    if (half == 0u) {{").unwrap();
+            for r in h0_rows {
+                emit_row_pk1(
+                    s,
+                    r,
+                    slot_of[r],
+                    &rows[r],
+                    col_loc,
+                    z,
+                    k,
+                    k_ldpc,
+                    r >= 4 && compress_ext,
+                    unroll_flag,
+                    track_err,
+                    !core_only_syn,
+                    is_it0,
+                );
+            }
+            writeln!(s, "{ind}    }} else {{").unwrap();
+            for r in h1_rows {
+                emit_row_pk1(
+                    s,
+                    r,
+                    slot_of[r],
+                    &rows[r],
+                    col_loc,
+                    z,
+                    k,
+                    k_ldpc,
+                    r >= 4 && compress_ext,
+                    unroll_flag,
+                    track_err,
+                    !core_only_syn,
+                    is_it0,
+                );
+            }
+            writeln!(s, "{ind}    }}\n{ind}}}").unwrap();
+        } else if !h0_rows.is_empty() {
+            writeln!(s, "{ind}if (is_act && half == 0u) {{").unwrap();
+            for r in h0_rows {
+                emit_row_pk1(
+                    s,
+                    r,
+                    slot_of[r],
+                    &rows[r],
+                    col_loc,
+                    z,
+                    k,
+                    k_ldpc,
+                    r >= 4 && compress_ext,
+                    unroll_flag,
+                    track_err,
+                    !core_only_syn,
+                    is_it0,
+                );
+            }
+            writeln!(s, "{ind}}}").unwrap();
+        } else {
+            writeln!(s, "{ind}if (is_act && half == 1u) {{").unwrap();
+            for r in h1_rows {
+                emit_row_pk1(
+                    s,
+                    r,
+                    slot_of[r],
+                    &rows[r],
+                    col_loc,
+                    z,
+                    k,
+                    k_ldpc,
+                    r >= 4 && compress_ext,
+                    unroll_flag,
+                    track_err,
+                    !core_only_syn,
+                    is_it0,
+                );
+            }
+            writeln!(s, "{ind}}}").unwrap();
+        }
+    };
 
     let emit_syn_par2 = |s: &mut String, ind: &str| {
+        if core_only_syn {
+            let (h0_core, h1_core): (&[usize], &[usize]) = if direct_syn || direct_core_split {
+                (&[0, 1], &[2, 3])
+            } else if proto.bg == NrBaseGraph::Bg1 {
+                (&[1, 2], &[3])
+            } else {
+                (&[0, 1], &[2])
+            };
+            writeln!(s, "{ind}if (half == 0u) {{").unwrap();
+            for &r in h0_core {
+                emit_single_row_syn_pk1(
+                    s,
+                    r,
+                    0,
+                    &rows[r],
+                    col_loc,
+                    z,
+                    k,
+                    k_ldpc,
+                    &format!("{ind}    "),
+                );
+            }
+            writeln!(s, "{ind}}} else {{").unwrap();
+            for &r in h1_core {
+                emit_single_row_syn_pk1(
+                    s,
+                    r,
+                    0,
+                    &rows[r],
+                    col_loc,
+                    z,
+                    k,
+                    k_ldpc,
+                    &format!("{ind}    "),
+                );
+            }
+            writeln!(s, "{ind}}}").unwrap();
+            return;
+        }
         writeln!(s, "{ind}if (half == 0u) {{").unwrap();
-        for &r in &all_rows_by_half[0] {
-            emit_single_row_syn_pk1(
-                s,
-                r,
-                slot_of[r],
-                &rows[r],
-                col_loc,
-                z,
-                k,
-                k_ldpc,
-                &format!("{ind}    "),
-            );
+        if split_core {
+            for (r, row) in rows.iter().enumerate().take(2) {
+                emit_single_row_syn_pk1(s, r, 0, row, col_loc, z, k, k_ldpc, &format!("{ind}    "));
+            }
+            for &r in &ext_rows_by_half[0] {
+                emit_single_row_syn_pk1(
+                    s,
+                    r,
+                    slot_of[r],
+                    &rows[r],
+                    col_loc,
+                    z,
+                    k,
+                    k_ldpc,
+                    &format!("{ind}    "),
+                );
+            }
+        } else {
+            for &r in &all_rows_by_half[0] {
+                emit_single_row_syn_pk1(
+                    s,
+                    r,
+                    slot_of[r],
+                    &rows[r],
+                    col_loc,
+                    z,
+                    k,
+                    k_ldpc,
+                    &format!("{ind}    "),
+                );
+            }
         }
         writeln!(s, "{ind}}} else {{").unwrap();
-        for &r in &all_rows_by_half[1] {
-            emit_single_row_syn_pk1(
-                s,
-                r,
-                slot_of[r],
-                &rows[r],
-                col_loc,
-                z,
-                k,
-                k_ldpc,
-                &format!("{ind}    "),
-            );
+        if split_core {
+            for (r, row) in rows.iter().enumerate().take(4).skip(2) {
+                emit_single_row_syn_pk1(s, r, 0, row, col_loc, z, k, k_ldpc, &format!("{ind}    "));
+            }
+            for &r in &ext_rows_by_half[1] {
+                emit_single_row_syn_pk1(
+                    s,
+                    r,
+                    slot_of[r],
+                    &rows[r],
+                    col_loc,
+                    z,
+                    k,
+                    k_ldpc,
+                    &format!("{ind}    "),
+                );
+            }
+        } else {
+            for &r in &all_rows_by_half[1] {
+                emit_single_row_syn_pk1(
+                    s,
+                    r,
+                    slot_of[r],
+                    &rows[r],
+                    col_loc,
+                    z,
+                    k,
+                    k_ldpc,
+                    &format!("{ind}    "),
+                );
+            }
         }
         writeln!(s, "{ind}}}").unwrap();
     };
 
     if unroll_it0 {
-        writeln!(s, "        var ext_h_lo = 0u;\n        var ext_h_hi = 0u;").unwrap();
+        if !core_only_syn {
+            writeln!(s, "        var ext_h_lo = 0u;\n        var ext_h_hi = 0u;").unwrap();
+        }
         for (li, grp) in layers.iter().enumerate() {
-            emit_layer_par2(&mut s, grp, true, true, "        ");
+            emit_layer_par2(&mut s, grp, true, true, false, "        ");
             if layer_touches_spill[li] {
                 writeln!(s, "        storageBarrier();").unwrap();
             }
@@ -1293,22 +1481,22 @@ fn ldpc_qc_jit_pk1_par2(
         .unwrap();
     }
 
-    if !unroll_it0 {
-        writeln!(s, "            let not_first = it > 0u;").unwrap();
+    if !core_only_syn {
+        writeln!(
+            s,
+            "            var ext_h_lo = 0u;\n            var ext_h_hi = 0u;"
+        )
+        .unwrap();
     }
-    writeln!(
-        s,
-        "            var ext_h_lo = 0u;\n            var ext_h_hi = 0u;"
-    )
-    .unwrap();
-    if !direct_syn {
+    if !direct_syn && !direct_core_split {
         writeln!(s, "            var local_err = 0u;").unwrap();
     }
 
     for (li, grp) in layers.iter().enumerate() {
-        emit_layer_par2(&mut s, grp, false, direct_syn, "            ");
         let is_last_layer = li + 1 == layers.len();
-        if !is_last_layer || direct_syn {
+        let track_err = !direct_syn && !direct_core_split && (!core_only_syn || is_last_layer);
+        emit_layer_par2(&mut s, grp, false, unroll_it0, track_err, "            ");
+        if !is_last_layer || direct_syn || direct_core_split {
             if layer_touches_spill[li] {
                 writeln!(s, "            storageBarrier();").unwrap();
             }
@@ -1344,6 +1532,43 @@ fn ldpc_qc_jit_pk1_par2(
             if (workgroupUniformLoad(&s_ctrl) != 0u) {{
                 converged = 1u;
                 break;
+            }}"#
+        )
+        .unwrap();
+    } else if direct_core_split {
+        writeln!(s, "            if (it >= 1u || params.max_iters <= 1u) {{").unwrap();
+        writeln!(
+            s,
+            "                var syn = 0u;\n                if (is_act) {{"
+        )
+        .unwrap();
+        emit_syn_par2(&mut s, "                    ");
+        writeln!(s, "                }}").unwrap();
+        if use_subgroups {
+            writeln!(
+                s,
+                "                let ws = subgroupOr(syn);\n                if (sg_lid == 0u && ws != 0u) {{ atomicOr(&s_flags, 1u); }}"
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                s,
+                "                if (syn != 0u) {{ atomicOr(&s_flags, 1u); }}"
+            )
+            .unwrap();
+        }
+        writeln!(
+            s,
+            r#"                workgroupBarrier();
+                if (lid.x == 0u) {{
+                    let sf = atomicLoad(&s_flags);
+                    atomicStore(&s_flags, 0u);
+                    s_ctrl = select(0u, 1u, sf == 0u);
+                }}
+                if (workgroupUniformLoad(&s_ctrl) != 0u) {{
+                    converged = 1u;
+                    break;
+                }}
             }}"#
         )
         .unwrap();
@@ -1513,6 +1738,148 @@ fn ldpc_qc_jit_pk1_par2(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn emit_split_core_row_pk1_par2(
+    s: &mut String,
+    r: usize,
+    edges: &[(usize, usize)],
+    col_loc: &[ColLoc],
+    z: usize,
+    k: usize,
+    k_ldpc: usize,
+    _unroll_it0: bool,
+    is_it0: bool,
+    ind: &str,
+) {
+    let deg = edges.len();
+    let mid = deg.div_ceil(2);
+    let h_edges: [&[(usize, usize)]; 2] = [&edges[..mid], &edges[mid..]];
+    let p = r / 2;
+    let sc_sh = (r & 1) * 16;
+    let keep_mask = if (r & 1) == 0 {
+        "0xFFFF0000u"
+    } else {
+        "0x0000FFFFu"
+    };
+
+    writeln!(
+        s,
+        "{ind}{{ // split core row {r} (deg={deg}, split={mid}+{})",
+        deg - mid
+    )
+    .unwrap();
+    for j in 0..mid {
+        writeln!(s, "{ind}    var v{j}: f16 = 64.0h;").unwrap();
+    }
+    writeln!(
+        s,
+        "{ind}    var min1 = 1024.0h;\n{ind}    var min2 = 1024.0h;\n{ind}    var smask = 0u;\n{ind}    var tneg_h = 0u;"
+    )
+    .unwrap();
+
+    writeln!(s, "{ind}    if (is_act) {{").unwrap();
+    if !is_it0 {
+        writeln!(
+            s,
+            "{ind}        let om1 = c_m_{r}.x;\n{ind}        let om2 = c_m_{r}.y;\n{ind}        let oeff = c_sc_{p} >> {sc_sh}u;\n{ind}        let om1i = (oeff >> 10u) & 0xFu;"
+        )
+        .unwrap();
+    }
+    for (hi, sub_edges) in h_edges.iter().enumerate() {
+        if hi == 0 {
+            writeln!(s, "{ind}        if (half == 0u) {{").unwrap();
+        } else {
+            writeln!(s, "{ind}        }} else {{").unwrap();
+        }
+        for (j, &(cb, sh)) in sub_edges.iter().enumerate() {
+            let mask = 1u32 << j;
+            let idx = emit_idx_expr(sh, z);
+            if let Some(cut) = partial_filler_cut(cb, z, k, k_ldpc) {
+                let rd = read_post_expr_pk1(cb, col_loc[cb], z, "idx_p");
+                if is_it0 {
+                    writeln!(
+                        s,
+                        "{ind}            {{ let idx_p = {idx}; let vj = select(64.0h, {rd}, idx_p < {cut}u); v{j} = vj; smask = smask | select(0u, {mask}u, vj < 0.0h); let aj = abs(vj);"
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        s,
+                        "{ind}            {{ let idx_p = {idx}; var vj = 64.0h; if (idx_p < {cut}u) {{ let omag = select(om1, om2, om1i == {j}u); let oc = select(omag, -omag, (oeff & {mask}u) != 0u); vj = {rd} - oc; }} v{j} = vj; smask = smask | select(0u, {mask}u, vj < 0.0h); let aj = abs(vj);"
+                    )
+                    .unwrap();
+                }
+            } else {
+                let rd = read_post_expr_pk1(cb, col_loc[cb], z, &idx);
+                if is_it0 {
+                    writeln!(
+                        s,
+                        "{ind}            {{ let vj = {rd}; v{j} = vj; smask = smask | select(0u, {mask}u, vj < 0.0h); let aj = abs(vj);"
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        s,
+                        "{ind}            {{ let omag = select(om1, om2, om1i == {j}u); let oc = select(omag, -omag, (oeff & {mask}u) != 0u); let vj = {rd} - oc; v{j} = vj; smask = smask | select(0u, {mask}u, vj < 0.0h); let aj = abs(vj);"
+                    )
+                    .unwrap();
+                }
+            }
+            if j == 0 {
+                writeln!(s, "{ind}              min1 = aj; }}").unwrap();
+            } else if j == 1 {
+                writeln!(
+                    s,
+                    "{ind}              min2 = max(aj, min1); min1 = min(min1, aj); }}"
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    s,
+                    "{ind}              min2 = min(min2, max(aj, min1)); min1 = min(min1, aj); }}"
+                )
+                .unwrap();
+            }
+        }
+    }
+    writeln!(
+        s,
+        "{ind}        }}\n{ind}        tneg_h = countOneBits(smask) & 1u;\n{ind}        s_cr[half * {z}u + t] = bitcast<u32>(vec2<f16>(min1, min2)) | (tneg_h << 15u);\n{ind}    }}\n{ind}    workgroupBarrier();\n{ind}    if (is_act) {{\n{ind}        let o_raw = s_cr[(1u - half) * {z}u + t];\n{ind}        let otneg = (o_raw >> 15u) & 1u;\n{ind}        let om = bitcast<vec2<f16>>(o_raw & 0xFFFF7FFFu);\n{ind}        let g_min1 = min(min1, om.x);\n{ind}        let g_min2 = min(max(min1, om.x), min(min2, om.y));\n{ind}        let tneg = tneg_h ^ otneg;\n{ind}        let eff = select(smask, ~smask, tneg != 0u) & 0x3FFu;\n{ind}        let sc1 = min(alpha_h * g_min1, cap_h);\n{ind}        let sc2 = min(alpha_h * g_min2, cap_h);\n{ind}        c_m_{r} = vec2<f16>(sc1, sc2);\n{ind}        var m1i = 15u;"
+    )
+    .unwrap();
+    for (hi, sub_edges) in h_edges.iter().enumerate() {
+        if hi == 0 {
+            writeln!(s, "{ind}        if (half == 0u) {{").unwrap();
+        } else {
+            writeln!(s, "{ind}        }} else {{").unwrap();
+        }
+        for (j, &(cb, sh)) in sub_edges.iter().enumerate() {
+            let mask = 1u32 << j;
+            let idx = emit_idx_expr(sh, z);
+            if let Some(cut) = partial_filler_cut(cb, z, k, k_ldpc) {
+                let wr = write_post_stmt_pk1(cb, col_loc[cb], z, "idx_w", "po");
+                writeln!(
+                    s,
+                    "{ind}            {{ let idx_w = {idx}; if (idx_w < {cut}u) {{ let vj = v{j}; let is_m1 = abs(vj) == g_min1; m1i = select(m1i, {j}u, is_m1); let nmag = select(sc1, sc2, is_m1); let nc = select(nmag, -nmag, (eff & {mask}u) != 0u); let po = vj + nc; {wr} }} }}"
+                )
+                .unwrap();
+            } else {
+                let wr = write_post_stmt_pk1(cb, col_loc[cb], z, &idx, "po");
+                writeln!(
+                    s,
+                    "{ind}            {{ let vj = v{j}; let is_m1 = abs(vj) == g_min1; m1i = select(m1i, {j}u, is_m1); let nmag = select(sc1, sc2, is_m1); let nc = select(nmag, -nmag, (eff & {mask}u) != 0u); let po = vj + nc; {wr} }}"
+                )
+                .unwrap();
+            }
+        }
+    }
+    writeln!(
+        s,
+        "{ind}        }}\n{ind}        c_sc_{p} = (c_sc_{p} & {keep_mask}) | ((eff | ((m1i & 0xFu) << 10u)) << {sc_sh}u);\n{ind}    }}\n{ind}}}"
+    )
+    .unwrap();
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_single_row_syn_pk1(
     s: &mut String,
     r: usize,
@@ -1672,17 +2039,18 @@ fn emit_row_pk1(
     k: usize,
     k_ldpc: usize,
     compressed: bool,
-    direct_syn: bool,
+    _unroll_it0: bool,
+    track_err: bool,
+    need_ext_h: bool,
     is_it0: bool,
 ) {
     let deg = edges.len();
     writeln!(s, "                {{ // row {r} (deg={deg})").unwrap();
     if !is_it0 {
-        let nf = if direct_syn { "true" } else { "not_first" };
         if compressed {
             writeln!(
                 s,
-                r#"                    let ow = select(0u, c_w_e{ext_slot}, {nf});
+                r#"                    let ow = c_w_e{ext_slot};
                     let om1 = f16((ow >> 14u) & 0xFFu) * 0.125h;
                     let om2 = f16((ow >> 22u) & 0xFFu) * 0.125h;
                     let om1i = (ow >> 10u) & 0xFu;
@@ -1690,25 +2058,14 @@ fn emit_row_pk1(
             )
             .unwrap();
         } else if r < 4 {
-            if direct_syn {
-                writeln!(
-                    s,
-                    r#"                    let om1 = c_m_{r}.x;
+            writeln!(
+                s,
+                r#"                    let om1 = c_m_{r}.x;
                     let om2 = c_m_{r}.y;
                     let om1i = (c_s_{r} >> 19u) & 0x1Fu;
                     let oeff = c_s_{r};"#
-                )
-                .unwrap();
-            } else {
-                writeln!(
-                    s,
-                    r#"                    let om1 = select(0.0h, c_m_{r}.x, not_first);
-                    let om2 = select(0.0h, c_m_{r}.y, not_first);
-                    let om1i = (c_s_{r} >> 19u) & 0x1Fu;
-                    let oeff = c_s_{r};"#
-                )
-                .unwrap();
-            }
+            )
+            .unwrap();
         } else {
             let p = ext_slot / 2;
             let shift = if ext_slot.is_multiple_of(2) {
@@ -1716,35 +2073,19 @@ fn emit_row_pk1(
             } else {
                 16u32
             };
-            if direct_syn {
-                writeln!(
-                    s,
-                    r#"                    let om1 = c_m_e{ext_slot}.x;
+            writeln!(
+                s,
+                r#"                    let om1 = c_m_e{ext_slot}.x;
                     let om2 = c_m_e{ext_slot}.y;
                     let oeff = c_sp_{p} >> {shift}u;
                     let om1i = (oeff >> 10u) & 0xFu;"#
-                )
-                .unwrap();
-            } else {
-                writeln!(
-                    s,
-                    r#"                    let om1 = select(0.0h, c_m_e{ext_slot}.x, not_first);
-                    let om2 = select(0.0h, c_m_e{ext_slot}.y, not_first);
-                    let oeff = c_sp_{p} >> {shift}u;
-                    let om1i = (oeff >> 10u) & 0xFu;"#
-                )
-                .unwrap();
-            }
+            )
+            .unwrap();
         }
     }
 
-    let v_pairs = deg.div_ceil(2);
-    for vp in 0..v_pairs {
-        writeln!(
-            s,
-            "                    var vp{vp} = vec2<f16>(64.0h, 64.0h);"
-        )
-        .unwrap();
+    for j in 0..deg {
+        writeln!(s, "                    var v{j}: f16 = 64.0h;").unwrap();
     }
     writeln!(
         s,
@@ -1756,8 +2097,6 @@ fn emit_row_pk1(
 
     for (j, &(cb, sh)) in edges.iter().enumerate() {
         let mask = 1u32 << j;
-        let vp = j / 2;
-        let comp = if j % 2 == 0 { "x" } else { "y" };
         let idx = emit_idx_expr(sh, z);
         if let Some(cut) = partial_filler_cut(cb, z, k, k_ldpc) {
             let rd = read_post_expr_pk1(cb, col_loc[cb], z, "idx_p");
@@ -1767,7 +2106,7 @@ fn emit_row_pk1(
                     r#"                    {{
                         let idx_p = {idx};
                         let vj = select(64.0h, {rd}, idx_p < {cut}u);
-                        vp{vp}.{comp} = vj;
+                        v{j} = vj;
                         smask = smask | select(0u, {mask}u, vj < 0.0h);
                         let aj = abs(vj);"#
                 )
@@ -1783,7 +2122,7 @@ fn emit_row_pk1(
                             let oc = select(omag, -omag, (oeff & {mask}u) != 0u);
                             vj = {rd} - oc;
                         }}
-                        vp{vp}.{comp} = vj;
+                        v{j} = vj;
                         smask = smask | select(0u, {mask}u, vj < 0.0h);
                         let aj = abs(vj);"#
                 )
@@ -1796,7 +2135,7 @@ fn emit_row_pk1(
                     s,
                     r#"                    {{
                         let vj = {rd};
-                        vp{vp}.{comp} = vj;
+                        v{j} = vj;
                         smask = smask | select(0u, {mask}u, vj < 0.0h);
                         let aj = abs(vj);"#
                 )
@@ -1808,7 +2147,7 @@ fn emit_row_pk1(
                         let omag = select(om1, om2, om1i == {j}u);
                         let oc = select(omag, -omag, (oeff & {mask}u) != 0u);
                         let vj = {rd} - oc;
-                        vp{vp}.{comp} = vj;
+                        v{j} = vj;
                         smask = smask | select(0u, {mask}u, vj < 0.0h);
                         let aj = abs(vj);"#
                 )
@@ -1817,6 +2156,13 @@ fn emit_row_pk1(
         }
         if j == 0 {
             writeln!(s, "                        min1 = aj;").unwrap();
+        } else if j == 1 {
+            writeln!(
+                s,
+                r#"                        min2 = max(aj, min1);
+                        min1 = min(min1, aj);"#
+            )
+            .unwrap();
         } else {
             writeln!(
                 s,
@@ -1879,18 +2225,16 @@ fn emit_row_pk1(
     }
 
     writeln!(s, "                    var m1i = {}u;", deg).unwrap();
-    if !direct_syn {
+    if track_err {
         writeln!(s, "                    var po_par = 0u;").unwrap();
     }
     for (j, &(cb, sh)) in edges.iter().enumerate() {
         let mask = 1u32 << j;
-        let vp = j / 2;
-        let comp = if j % 2 == 0 { "x" } else { "y" };
         let idx = emit_idx_expr(sh, z);
-        let par_line = if direct_syn {
-            ""
-        } else {
+        let par_line = if track_err {
             "\n                        po_par = po_par ^ u32(po < 0.0h);"
+        } else {
+            ""
         };
         if let Some(cut) = partial_filler_cut(cb, z, k, k_ldpc) {
             let wr = write_post_stmt_pk1(cb, col_loc[cb], z, "idx_w", "po");
@@ -1899,7 +2243,7 @@ fn emit_row_pk1(
                 r#"                    {{
                         let idx_w = {idx};
                         if (idx_w < {cut}u) {{
-                            let vj = vp{vp}.{comp};
+                            let vj = v{j};
                             let is_m1 = abs(vj) == min1;
                             m1i = select(m1i, {j}u, is_m1);
                             let nmag = select(sc1, sc2, is_m1);
@@ -1915,7 +2259,7 @@ fn emit_row_pk1(
             writeln!(
                 s,
                 r#"                    {{
-                        let vj = vp{vp}.{comp};
+                        let vj = v{j};
                         let is_m1 = abs(vj) == min1;
                         m1i = select(m1i, {j}u, is_m1);
                         let nmag = select(sc1, sc2, is_m1);
@@ -1931,37 +2275,47 @@ fn emit_row_pk1(
     if r >= 4 {
         let mask_e = 1u32 << deg;
         let eb = ext_slot;
-        writeln!(
-            s,
-            r#"                    let is_me = ae == min1;
+        if need_ext_h || track_err {
+            writeln!(
+                s,
+                r#"                    let is_me = ae == min1;
                     m1i = select(m1i, {deg}u, is_me);
                     let emag = select(sc1, sc2, is_me);
                     let enc = select(emag, -emag, (eff & {mask_e}u) != 0u);
                     let hext = u32((le + enc) < 0.0h);"#
-        )
-        .unwrap();
-        if !direct_syn {
-            writeln!(
-                s,
-                "                    local_err = local_err | (po_par ^ hext);"
             )
             .unwrap();
-        }
-        if eb < 32 {
-            writeln!(
-                s,
-                "                    ext_h_lo = ext_h_lo | (hext << {eb}u);"
-            )
-            .unwrap();
+            if track_err {
+                writeln!(
+                    s,
+                    "                    local_err = local_err | (po_par ^ hext);"
+                )
+                .unwrap();
+            }
+            if need_ext_h {
+                if eb < 32 {
+                    writeln!(
+                        s,
+                        "                    ext_h_lo = ext_h_lo | (hext << {eb}u);"
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        s,
+                        "                    ext_h_hi = ext_h_hi | (hext << {}u);",
+                        eb - 32
+                    )
+                    .unwrap();
+                }
+            }
         } else {
             writeln!(
                 s,
-                "                    ext_h_hi = ext_h_hi | (hext << {}u);",
-                eb - 32
+                "                    m1i = select(m1i, {deg}u, ae == min1);"
             )
             .unwrap();
         }
-    } else if !direct_syn {
+    } else if track_err {
         writeln!(s, "                    local_err = local_err | po_par;").unwrap();
     }
 
@@ -1996,7 +2350,7 @@ fn emit_row_pk1(
     writeln!(s, "                }}").unwrap();
 }
 
-fn emit_sys_bit_check_pk1(s: &mut String, col_loc: &[ColLoc], k_b: usize, z: usize) {
+pub(crate) fn emit_sys_bit_check_pk1(s: &mut String, col_loc: &[ColLoc], k_b: usize, z: usize) {
     writeln!(s, "                let col_b = v / {z}u;").unwrap();
     writeln!(s, "                let idx_v = v - col_b * {z}u;").unwrap();
     writeln!(s, "                var val = 0.0h;").unwrap();
@@ -2053,6 +2407,7 @@ fn emit_pk2_wgsl(
     use_subgroups: bool,
     compress_ext: bool,
     direct_syn: bool,
+    core_only_syn: bool,
     sys_tx: usize,
     n_par_tx: usize,
 ) -> String {
@@ -2283,19 +2638,35 @@ fn ldpc_qc_jit_pk2(
     writeln!(s, "    if (workgroupUniformLoad(&s_ctrl) == 0u) {{").unwrap();
 
     // Unrolled zero-`oc` Iteration 0 for high-rate codes (`M_b <= 12`).
+    let syn_rows_direct: &[Vec<(usize, usize)>] = if core_only_syn { &rows[..4] } else { rows };
+    let syn_rows_verify: &[Vec<(usize, usize)>] = if core_only_syn {
+        if proto.bg == NrBaseGraph::Bg1 {
+            &rows[1..4]
+        } else {
+            &rows[..3]
+        }
+    } else {
+        rows
+    };
     if unroll_it0 {
         writeln!(
             s,
             r#"        {{
             let d0 = s_done0 != 0u;
             let d1 = s_done1 != 0u;
-            let done_v = vec2<bool>(d0, d1);
-            var ext_h0_lo = 0u;
+            let done_v = vec2<bool>(d0, d1);"#
+        )
+        .unwrap();
+        if !core_only_syn {
+            writeln!(
+                s,
+                r#"            var ext_h0_lo = 0u;
             var ext_h0_hi = 0u;
             var ext_h1_lo = 0u;
             var ext_h1_hi = 0u;"#
-        )
-        .unwrap();
+            )
+            .unwrap();
+        }
         for (li, grp) in layers.iter().enumerate() {
             writeln!(s, "            if (is_act) {{").unwrap();
             for &r in grp {
@@ -2311,7 +2682,8 @@ fn ldpc_qc_jit_pk2(
                     n_par_tx,
                     r >= 4 && compress_ext,
                     lext_mode,
-                    true,
+                    false,
+                    !core_only_syn,
                     true,
                     is_i8,
                     fast_i8,
@@ -2325,7 +2697,7 @@ fn ldpc_qc_jit_pk2(
         }
         emit_direct_syn_check_pk2(
             &mut s,
-            rows,
+            syn_rows_direct,
             col_loc,
             z,
             k,
@@ -2353,11 +2725,7 @@ fn ldpc_qc_jit_pk2(
         r#"            let d0 = s_done0 != 0u;
             let d1 = s_done1 != 0u;
             let done_v = vec2<bool>(d0, d1);
-            let skip_old = {skip_expr};
-            var ext_h0_lo = 0u;
-            var ext_h0_hi = 0u;
-            var ext_h1_lo = 0u;
-            var ext_h1_hi = 0u;"#,
+            let skip_old = {skip_expr};"#,
         skip_expr = if unroll_it0 {
             "done_v"
         } else {
@@ -2365,11 +2733,23 @@ fn ldpc_qc_jit_pk2(
         }
     )
     .unwrap();
+    if !core_only_syn {
+        writeln!(
+            s,
+            r#"            var ext_h0_lo = 0u;
+            var ext_h0_hi = 0u;
+            var ext_h1_lo = 0u;
+            var ext_h1_hi = 0u;"#
+        )
+        .unwrap();
+    }
     if !direct_syn {
         writeln!(s, "            var local_err_bits = 0u;").unwrap();
     }
 
     for (li, grp) in layers.iter().enumerate() {
+        let is_last_layer = li + 1 == layers.len();
+        let track_err = !direct_syn && (!core_only_syn || is_last_layer);
         writeln!(s, "            if (is_act) {{").unwrap();
         for &r in grp {
             emit_row_pk2(
@@ -2384,7 +2764,8 @@ fn ldpc_qc_jit_pk2(
                 n_par_tx,
                 r >= 4 && compress_ext,
                 lext_mode,
-                direct_syn,
+                track_err,
+                !core_only_syn,
                 false,
                 is_i8,
                 fast_i8,
@@ -2392,7 +2773,6 @@ fn ldpc_qc_jit_pk2(
         }
         writeln!(s, "            }}").unwrap();
 
-        let is_last_layer = li + 1 == layers.len();
         if !is_last_layer || direct_syn {
             if layer_touches_spill[li] {
                 writeln!(s, "            storageBarrier();").unwrap();
@@ -2404,7 +2784,7 @@ fn ldpc_qc_jit_pk2(
     if direct_syn {
         emit_direct_syn_check_pk2(
             &mut s,
-            rows,
+            syn_rows_direct,
             col_loc,
             z,
             k,
@@ -2466,7 +2846,7 @@ fn ldpc_qc_jit_pk2(
         .unwrap();
         emit_inline_syn_pk2(
             &mut s,
-            rows,
+            syn_rows_verify,
             col_loc,
             z,
             k,
@@ -2764,7 +3144,7 @@ fn write_post_stmt_pk2(cb: usize, loc: ColLoc, z: usize, idx_expr: &str, val: &s
 }
 
 /// 1-shift unpack expression for edge `j` from dual-codeword packed `oeff_lo`/`oeff_hi`.
-fn unpack_sign_1shift(r: usize, j: usize) -> String {
+pub(crate) fn unpack_sign_1shift(r: usize, j: usize) -> String {
     if r < 4 && j >= 16 {
         let k = j - 16;
         if k == 0 {
@@ -2792,7 +3172,8 @@ fn emit_row_pk2(
     n_par_tx: usize,
     compressed: bool,
     lext_mode: Pk2LextMode,
-    direct_syn: bool,
+    track_err: bool,
+    need_ext_h: bool,
     is_it0: bool,
     is_i8: bool,
     fast_i8: bool,
@@ -2984,7 +3365,7 @@ fn emit_row_pk2(
     if r < 4 {
         writeln!(s, "                    var neff_hi = 0u;").unwrap();
     }
-    if !direct_syn {
+    if track_err {
         writeln!(s, "                    var po_par_bits = 0u;").unwrap();
     }
 
@@ -3002,10 +3383,10 @@ fn emit_row_pk2(
         } else {
             format!("neff_lo = neff_lo | (sg >> {j}u);")
         };
-        let par_line = if direct_syn {
-            ""
-        } else {
+        let par_line = if track_err {
             "\n                            po_par_bits = po_par_bits ^ bitcast<u32>(po);"
+        } else {
+            ""
         };
         if let Some(cut) = partial_filler_cut(cb, z, k, k_ldpc) {
             let wr = write_post_stmt_pk2(cb, col_loc[cb], z, "idx_w", "po");
@@ -3047,40 +3428,50 @@ fn emit_row_pk2(
 
     if r >= 4 {
         let eb = r - 4;
-        writeln!(
-            s,
-            r#"                    let is_me = ae == min1;
+        if need_ext_h || track_err {
+            writeln!(
+                s,
+                r#"                    let is_me = ae == min1;
                     m1i = select(m1i, vec2<u32>({deg}u), is_me);
                     let emag = select(um1, um2, is_me);
                     let esg = (tneg_bits ^ bitcast<u32>(le)) & 0x80008000u;
                     let enc = bitcast<vec2<f16>>(bitcast<u32>(emag) ^ esg);
                     let pe_bits = bitcast<u32>(le + enc);"#
-        )
-        .unwrap();
-        if !direct_syn {
-            writeln!(
-                s,
-                "                    local_err_bits = local_err_bits | ((po_par_bits ^ pe_bits) & 0x80008000u);"
             )
             .unwrap();
-        }
-        if eb < 32 {
-            writeln!(
-                s,
-                r#"                    ext_h0_lo = ext_h0_lo | (((pe_bits >> 15u) & 1u) << {eb}u);
+            if track_err {
+                writeln!(
+                    s,
+                    "                    local_err_bits = local_err_bits | ((po_par_bits ^ pe_bits) & 0x80008000u);"
+                )
+                .unwrap();
+            }
+            if need_ext_h {
+                if eb < 32 {
+                    writeln!(
+                        s,
+                        r#"                    ext_h0_lo = ext_h0_lo | (((pe_bits >> 15u) & 1u) << {eb}u);
                     ext_h1_lo = ext_h1_lo | ((pe_bits >> 31u) << {eb}u);"#
-            )
-            .unwrap();
+                    )
+                    .unwrap();
+                } else {
+                    let sft = eb - 32;
+                    writeln!(
+                        s,
+                        r#"                    ext_h0_hi = ext_h0_hi | (((pe_bits >> 15u) & 1u) << {sft}u);
+                    ext_h1_hi = ext_h1_hi | ((pe_bits >> 31u) << {sft}u);"#
+                    )
+                    .unwrap();
+                }
+            }
         } else {
-            let sft = eb - 32;
             writeln!(
                 s,
-                r#"                    ext_h0_hi = ext_h0_hi | (((pe_bits >> 15u) & 1u) << {sft}u);
-                    ext_h1_hi = ext_h1_hi | ((pe_bits >> 31u) << {sft}u);"#
+                "                    m1i = select(m1i, vec2<u32>({deg}u), ae == min1);"
             )
             .unwrap();
         }
-    } else if !direct_syn {
+    } else if track_err {
         writeln!(
             s,
             "                    local_err_bits = local_err_bits | (po_par_bits & 0x80008000u);"

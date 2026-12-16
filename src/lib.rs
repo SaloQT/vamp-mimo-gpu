@@ -10,6 +10,7 @@ pub mod gpu;
 pub mod ldpc;
 pub mod nr_ldpc;
 pub mod nr_ldpc_jit;
+mod nr_ldpc_jit_vec2;
 mod nr_ldpc_tables;
 
 use std::f64::consts::FRAC_1_SQRT_2;

@@ -1302,6 +1302,42 @@ fn gpu_slot_fastpath_handles_batch_growth_mode_switch_and_buffer_resize() {
         all_info.extend_from_slice(&info);
     }
 
+    // Also exercise Pk1Par2Vec2 (Z=384, M_b=24 R=1/2) and split-core direct_syn (R=8/9) on
+    // the exact same cached engine before switching back to R=1/3.
+    for (k_case, n_case, ebno_case, num_cw) in [
+        (8448usize, 9504usize, 5.5_f64, 4usize),
+        (8448usize, 16896usize, 2.5_f64, 8usize),
+    ] {
+        let c_nr = NrLdpcCode::new(k_case, n_case, NrBaseGraph::Auto);
+        let c_proto = c_nr.qc_proto();
+        let c_rate = k_case as f64 / n_case as f64;
+        let c_s2 = 1.0 / (2.0 * c_rate * 10.0_f64.powf(ebno_case / 10.0));
+        let c_std = c_s2.sqrt();
+        let mut c_info = Vec::with_capacity(num_cw * k_case);
+        let mut c_i8 = Vec::with_capacity(num_cw * n_case);
+        for _ in 0..num_cw {
+            let info: Vec<u8> = (0..k_case).map(|_| rng.bit()).collect();
+            let tx = c_nr.encode_tx(&info);
+            for &b in &tx {
+                let x = if b == 1 { 1.0 } else { -1.0 };
+                let l = (2.0 * (x + c_std * rng.normal()) / c_s2) as f32;
+                c_i8.push((l * 4.0).round().clamp(-127.0, 127.0) as i8);
+            }
+            c_info.extend_from_slice(&info);
+        }
+        let res = engine
+            .decode_nr_ldpc_i8_packed(&c_proto, &c_i8, 0.25, num_cw, 12, 0.75, false)
+            .expect("slot fastpath decode");
+        assert!(res.converged.iter().all(|&c| c));
+        for cw in 0..num_cw {
+            for b in 0..k_case {
+                let got =
+                    ((res.packed_bits[cw * res.words_per_cw + (b / 32)] >> (b % 32)) & 1) as u8;
+                assert_eq!(got, c_info[cw * k_case + b]);
+            }
+        }
+    }
+
     for num_cw in [1usize, 32, 65, 1] {
         let res = engine
             .decode_nr_ldpc_i8_packed(
