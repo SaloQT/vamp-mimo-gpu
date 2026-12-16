@@ -23,17 +23,17 @@ struct EpParams {
 @group(0) @binding(4) var<storage, read_write> out_llrs: array<f32>; // [total_bits]
 
 // ~19.4 KB total LDS (stride 65 eliminates all 32-way LDS bank conflicts!)
-var<workgroup> s_l: array<f32, 4160>;     // 64 * 65 = 16.6 KB: holds Q -> L -> L^-1 in-place!
+// Lower triangle of `s_l` (c <= r) holds L; strict upper triangle (c > r) holds (L^-1)^T with ZERO barriers!
+var<workgroup> s_l: array<f32, 4160>;     // 64 * 65 = 16.6 KB: holds Q -> L (lower) & (L^-1)^T (strict upper)
 var<workgroup> s_bvec: array<f32, 64>;
 var<workgroup> s_ep_lam: array<f32, 64>;  // per-stream site precision Lambda_j
 var<workgroup> s_ep_gam: array<f32, 64>;  // per-stream site natural mean gamma_j
 var<workgroup> s_rhs: array<f32, 64>;
 var<workgroup> s_mu: array<f32, 64>;
 var<workgroup> s_mu_prev: array<f32, 64>;
-var<workgroup> s_row_tmp: array<f32, 64>;
+var<workgroup> s_inv_d: array<f32, 64>;
 var<workgroup> s_tcav: array<f32, 64>;
 var<workgroup> s_taucav: array<f32, 64>;
-var<workgroup> s_inv_diag: f32;
 var<workgroup> s_max_diff: array<f32, 64>;
 var<workgroup> s_done: u32;
 
@@ -129,81 +129,155 @@ fn ep_detect(
         }
         workgroupBarrier();
 
-        // 2. Parallel In-Place Cholesky Q = L L^T in LDS
+        // 2. Gauss-Folded 1-Barrier-Per-Step Cholesky Q = L L^T in LDS (100% 64-thread balance!)
         for (var k: u32 = 0u; k < n; k = k + 1u) {
-            if (valid && tid == 0u) {
-                let lkk = sqrt(max(s_l[k * 65u + k], 1e-8));
-                s_l[k * 65u + k] = lkk;
-                s_inv_diag = 1.0 / lkk;
-            }
-            workgroupBarrier();
-
-            if (valid && tid > k && tid < n) {
-                s_l[tid * 65u + k] = s_l[tid * 65u + k] * s_inv_diag;
-            }
-            workgroupBarrier();
-
-            if (valid && tid > k && tid < n) {
-                let row_i = tid * 65u;
-                let lik = s_l[row_i + k];
-                for (var j: u32 = k + 1u; j <= tid; j = j + 1u) {
-                    s_l[row_i + j] = fma(-lik, s_l[j * 65u + k], s_l[row_i + j]);
+            if (valid) {
+                let akk = max(s_l[k * 65u + k], 1e-8);
+                let inv_k = inverseSqrt(akk);
+                if (tid == 0u) {
+                    s_inv_d[k] = inv_k;
+                }
+                let rem = (n - 1u) - k;
+                if (rem > 0u) {
+                    let inv_akk = inv_k * inv_k;
+                    let tri = (rem * (rem + 1u)) >> 1u;
+                    let row_w = rem + 1u;
+                    let inv_rw = 1.0 / f32(row_w);
+                    var u = tid;
+                    loop {
+                        if (u >= tri) { break; }
+                        var fr = u32(f32(u) * inv_rw);
+                        if ((fr + 1u) * row_w <= u) { fr = fr + 1u; }
+                        let fc = u - fr * row_w;
+                        let fold = fc > fr;
+                        let a = select(fr, (rem - 1u) - fr, fold);
+                        let b = select(fc, rem - fc, fold);
+                        let i = k + 1u + a;
+                        let j = k + 1u + b;
+                        let lik = s_l[i * 65u + k];
+                        let ljk = s_l[j * 65u + k];
+                        s_l[i * 65u + j] = fma(-lik * inv_akk, ljk, s_l[i * 65u + j]);
+                        u = u + 64u;
+                    }
                 }
             }
             workgroupBarrier();
         }
-
-        // 3. Forward substitution L y = rhs, then backward substitution L^T mu = y
-        for (var k: u32 = 0u; k < n; k = k + 1u) {
-            if (valid && tid == 0u) {
-                s_rhs[k] = s_rhs[k] / s_l[k * 65u + k];
+        if (valid) {
+            let tri_n = (n * (n + 1u)) >> 1u;
+            let row_w = n + 1u;
+            let inv_rw = 1.0 / f32(row_w);
+            var u = tid;
+            loop {
+                if (u >= tri_n) { break; }
+                var fr = u32(f32(u) * inv_rw);
+                if ((fr + 1u) * row_w <= u) { fr = fr + 1u; }
+                let fc = u - fr * row_w;
+                let fold = fc > fr;
+                let i = select(fr, (n - 1u) - fr, fold);
+                let k = select(fc, n - fc, fold);
+                s_l[i * 65u + k] = s_l[i * 65u + k] * s_inv_d[k];
+                u = u + 64u;
             }
-            workgroupBarrier();
-            if (valid && tid > k && tid < n) {
-                s_rhs[tid] = fma(-s_l[tid * 65u + k], s_rhs[k], s_rhs[tid]);
+        }
+        workgroupBarrier();
+
+        // 3. 1-Barrier-Per-Step Forward (L y = rhs) & Backward (L^T mu = y) substitution (ZERO divisions!)
+        for (var k: u32 = 0u; k < n; k = k + 1u) {
+            if (valid && tid >= k && tid < n) {
+                let yk = s_rhs[k] * s_inv_d[k];
+                if (tid == k) {
+                    s_rhs[k] = yk;
+                } else {
+                    s_rhs[tid] = fma(-s_l[tid * 65u + k], yk, s_rhs[tid]);
+                }
             }
             workgroupBarrier();
         }
         for (var rk: u32 = 0u; rk < n; rk = rk + 1u) {
             let k = (n - 1u) - rk;
-            if (valid && tid == 0u) {
-                s_mu[k] = s_rhs[k] / s_l[k * 65u + k];
-            }
-            workgroupBarrier();
-            if (valid && tid < k) {
-                s_rhs[tid] = fma(-s_l[k * 65u + tid], s_mu[k], s_rhs[tid]);
-            }
-            workgroupBarrier();
-        }
-
-        // 4. In-Place Lower-Triangular Inversion L -> L^-1 inside s_l (ZERO extra matrix buffer!)
-        for (var i: u32 = 0u; i < n; i = i + 1u) {
-            if (valid && tid < i) {
-                var sum = 0.0;
-                let row_i = i * 65u;
-                for (var k: u32 = tid; k < i; k = k + 1u) {
-                    sum = fma(s_l[row_i + k], s_l[k * 65u + tid], sum);
+            if (valid && tid <= k) {
+                let mk = s_rhs[k] * s_inv_d[k];
+                if (tid == k) {
+                    s_mu[k] = mk;
+                } else {
+                    s_rhs[tid] = fma(-s_l[k * 65u + tid], mk, s_rhs[tid]);
                 }
-                s_row_tmp[tid] = -sum / s_l[row_i + i];
-            }
-            workgroupBarrier();
-
-            if (valid && tid < i) {
-                s_l[i * 65u + tid] = s_row_tmp[tid];
-            }
-            if (valid && tid == i) {
-                s_l[i * 65u + i] = 1.0 / s_l[i * 65u + i];
             }
             workgroupBarrier();
         }
+
+        // 4. 2-Level Block-Recursive Lower-Triangular Inversion L -> L^-1 (ZERO extra LDS, 2 barriers!)
+        let half = n >> 1u;
+        var diag_sig2 = 0.0;
+        if (valid && tid < n) {
+            let x_diag = s_inv_d[tid];
+            diag_sig2 = x_diag * x_diag;
+            let end_row = select(n, half, tid < half);
+            let upper_row = tid * 65u;
+            for (var i: u32 = tid + 1u; i < end_row; i = i + 1u) {
+                let row_i = i * 65u;
+                var sum = s_l[row_i + tid] * x_diag;
+                for (var k: u32 = tid + 1u; k < i; k = k + 1u) {
+                    sum = fma(s_l[row_i + k], s_l[upper_row + k], sum);
+                }
+                let x_it = -sum * s_inv_d[i];
+                s_l[upper_row + i] = x_it;
+                diag_sig2 = fma(x_it, x_it, diag_sig2);
+            }
+        }
+        workgroupBarrier();
+
+        let n_bot = n - half;
+        let rect_cnt = n_bot * half;
+        let inv_half = 1.0 / f32(max(half, 1u));
+        if (valid) {
+            var u = tid;
+            loop {
+                if (u >= rect_cnt) { break; }
+                var dr = u32(f32(u) * inv_half);
+                if ((dr + 1u) * half <= u) { dr = dr + 1u; }
+                let c = u - dr * half;
+                let row_l21 = (half + dr) * 65u;
+                let col_x11 = c * 65u;
+                var sum = s_l[row_l21 + c] * s_inv_d[c];
+                for (var k: u32 = c + 1u; k < half; k = k + 1u) {
+                    sum = fma(s_l[row_l21 + k], s_l[col_x11 + k], sum);
+                }
+                s_l[col_x11 + half + dr] = sum;
+                u = u + 64u;
+            }
+        }
+        workgroupBarrier();
+
+        if (valid) {
+            var u = tid;
+            loop {
+                if (u >= rect_cnt) { break; }
+                var dr = u32(f32(u) * inv_half);
+                if ((dr + 1u) * half <= u) { dr = dr + 1u; }
+                let c = u - dr * half;
+                let i = half + dr;
+                let t_col = c * 65u + half;
+                var sum = s_inv_d[i] * s_l[t_col + dr];
+                for (var dk: u32 = 0u; dk < dr; dk = dk + 1u) {
+                    sum = fma(s_l[(half + dk) * 65u + i], s_l[t_col + dk], sum);
+                }
+                s_l[i * 65u + c] = -sum;
+                u = u + 64u;
+            }
+        }
+        workgroupBarrier();
 
         // 5. Exact per-stream diag(Q^-1), cavity, & 1-pass shifted PAM moment matching
         var diff_mu = 0.0;
         if (valid && tid < n) {
-            var sig2 = 0.0;
-            for (var i: u32 = tid; i < n; i = i + 1u) {
-                let v = s_l[i * 65u + tid];
-                sig2 = fma(v, v, sig2);
+            var sig2 = diag_sig2;
+            if (tid < half) {
+                for (var i: u32 = half; i < n; i = i + 1u) {
+                    let v = s_l[i * 65u + tid];
+                    sig2 = fma(v, v, sig2);
+                }
             }
             let lam_old = s_ep_lam[tid];
             let gam_old = s_ep_gam[tid];
@@ -259,17 +333,20 @@ fn ep_detect(
         s_max_diff[tid] = diff_mu;
         workgroupBarrier();
 
-        var stride = 32u;
-        loop {
-            if (stride == 0u) { break; }
-            if (tid < stride) {
-                s_max_diff[tid] = max(s_max_diff[tid], s_max_diff[tid + stride]);
-            }
-            workgroupBarrier();
-            stride = stride >> 1u;
+        // 2-barrier 8-way chunked max reduction (saves 4 barriers/iter!)
+        if (tid < 8u) {
+            let b = tid * 8u;
+            let m0 = max(max(s_max_diff[b], s_max_diff[b + 1u]), max(s_max_diff[b + 2u], s_max_diff[b + 3u]));
+            let m1 = max(max(s_max_diff[b + 4u], s_max_diff[b + 5u]), max(s_max_diff[b + 6u], s_max_diff[b + 7u]));
+            s_max_diff[tid] = max(m0, m1);
         }
-        if (tid == 0u && it >= 3u && s_max_diff[0] < 1.5e-3) {
-            s_done = 1u;
+        workgroupBarrier();
+        if (tid == 0u && it >= 3u) {
+            let m0 = max(max(s_max_diff[0], s_max_diff[1]), max(s_max_diff[2], s_max_diff[3]));
+            let m1 = max(max(s_max_diff[4], s_max_diff[5]), max(s_max_diff[6], s_max_diff[7]));
+            if (max(m0, m1) < 1.5e-3) {
+                s_done = 1u;
+            }
         }
         workgroupBarrier();
     }
@@ -301,19 +378,23 @@ fn ep_detect(
                 if (((gray_code(cid, a) >> shift) & 1u) == 1u) { m1 = max(m1, val); }
                 else { m0 = max(m0, val); }
             }
-            var s1 = 0.0;
-            var s0 = 0.0;
-            for (var a: u32 = 0u; a < pam; a = a + 1u) {
-                let diff = t_cav - pam_sym(cid, a);
-                let val = -0.5 * tau_cav * diff * diff;
-                if (((gray_code(cid, a) >> shift) & 1u) == 1u) { s1 = s1 + exp(val - m1); }
-                else { s0 = s0 + exp(val - m0); }
+            if (abs(m1 - m0) > 22.5) {
+                out_llrs[out_base + tid * bpr + b] = clamp(m1 - m0, -20.0, 20.0);
+            } else {
+                var s1 = 0.0;
+                var s0 = 0.0;
+                for (var a: u32 = 0u; a < pam; a = a + 1u) {
+                    let diff = t_cav - pam_sym(cid, a);
+                    let val = -0.5 * tau_cav * diff * diff;
+                    if (((gray_code(cid, a) >> shift) & 1u) == 1u) { s1 = s1 + exp(val - m1); }
+                    else { s0 = s0 + exp(val - m0); }
+                }
+                out_llrs[out_base + tid * bpr + b] = clamp(
+                    (m1 + log(max(s1, 1e-30))) - (m0 + log(max(s0, 1e-30))),
+                    -20.0,
+                    20.0,
+                );
             }
-            out_llrs[out_base + tid * bpr + b] = clamp(
-                (m1 + log(max(s1, 1e-30))) - (m0 + log(max(s0, 1e-30))),
-                -20.0,
-                20.0,
-            );
         }
     }
 }

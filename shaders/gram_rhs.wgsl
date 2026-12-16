@@ -36,6 +36,7 @@ fn compute_gram(
     let a_base = ch * m * n;
     let g_base = ch * n * n;
     // Exploit symmetry: compute only upper triangle (n*(n+1)/2 entries) and mirror!
+    // Zero-barrier L0-cached sweep keeps 100% CU occupancy with zero barrier overhead.
     let tri_total = (n * (n + 1u)) >> 1u;
 
     var idx = lid.x;
@@ -43,7 +44,6 @@ fn compute_gram(
         if (idx >= tri_total) {
             break;
         }
-        // Map linear upper-triangle index -> (i, j) with i <= j
         var i = 0u;
         var rem = idx;
         loop {
@@ -148,23 +148,43 @@ fn compute_rhs_slot(
             if (j >= n) { break; }
             var a0 = 0.0; var a1 = 0.0; var a2 = 0.0; var a3 = 0.0;
             var a4 = 0.0; var a5 = 0.0; var a6 = 0.0;
-            for (var r: u32 = 0u; r < m; r = r + 1u) {
-                let av = a_mats[a_base + r * n + j];
-                if (0u < cnt) { a0 = fma(av, y_vecs[(sym0 + 0u) * m + r], a0); }
-                if (1u < cnt) { a1 = fma(av, y_vecs[(sym0 + 1u) * m + r], a1); }
-                if (2u < cnt) { a2 = fma(av, y_vecs[(sym0 + 2u) * m + r], a2); }
-                if (3u < cnt) { a3 = fma(av, y_vecs[(sym0 + 3u) * m + r], a3); }
-                if (4u < cnt) { a4 = fma(av, y_vecs[(sym0 + 4u) * m + r], a4); }
-                if (5u < cnt) { a5 = fma(av, y_vecs[(sym0 + 5u) * m + r], a5); }
-                if (6u < cnt) { a6 = fma(av, y_vecs[(sym0 + 6u) * m + r], a6); }
+            if (cnt == 7u) {
+                for (var r: u32 = 0u; r < m; r = r + 1u) {
+                    let av = a_mats[a_base + r * n + j];
+                    a0 = fma(av, y_vecs[(sym0 + 0u) * m + r], a0);
+                    a1 = fma(av, y_vecs[(sym0 + 1u) * m + r], a1);
+                    a2 = fma(av, y_vecs[(sym0 + 2u) * m + r], a2);
+                    a3 = fma(av, y_vecs[(sym0 + 3u) * m + r], a3);
+                    a4 = fma(av, y_vecs[(sym0 + 4u) * m + r], a4);
+                    a5 = fma(av, y_vecs[(sym0 + 5u) * m + r], a5);
+                    a6 = fma(av, y_vecs[(sym0 + 6u) * m + r], a6);
+                }
+                b_vecs[(sym0 + 0u) * n + j] = a0;
+                b_vecs[(sym0 + 1u) * n + j] = a1;
+                b_vecs[(sym0 + 2u) * n + j] = a2;
+                b_vecs[(sym0 + 3u) * n + j] = a3;
+                b_vecs[(sym0 + 4u) * n + j] = a4;
+                b_vecs[(sym0 + 5u) * n + j] = a5;
+                b_vecs[(sym0 + 6u) * n + j] = a6;
+            } else {
+                for (var r: u32 = 0u; r < m; r = r + 1u) {
+                    let av = a_mats[a_base + r * n + j];
+                    if (0u < cnt) { a0 = fma(av, y_vecs[(sym0 + 0u) * m + r], a0); }
+                    if (1u < cnt) { a1 = fma(av, y_vecs[(sym0 + 1u) * m + r], a1); }
+                    if (2u < cnt) { a2 = fma(av, y_vecs[(sym0 + 2u) * m + r], a2); }
+                    if (3u < cnt) { a3 = fma(av, y_vecs[(sym0 + 3u) * m + r], a3); }
+                    if (4u < cnt) { a4 = fma(av, y_vecs[(sym0 + 4u) * m + r], a4); }
+                    if (5u < cnt) { a5 = fma(av, y_vecs[(sym0 + 5u) * m + r], a5); }
+                    if (6u < cnt) { a6 = fma(av, y_vecs[(sym0 + 6u) * m + r], a6); }
+                }
+                if (0u < cnt) { b_vecs[(sym0 + 0u) * n + j] = a0; }
+                if (1u < cnt) { b_vecs[(sym0 + 1u) * n + j] = a1; }
+                if (2u < cnt) { b_vecs[(sym0 + 2u) * n + j] = a2; }
+                if (3u < cnt) { b_vecs[(sym0 + 3u) * n + j] = a3; }
+                if (4u < cnt) { b_vecs[(sym0 + 4u) * n + j] = a4; }
+                if (5u < cnt) { b_vecs[(sym0 + 5u) * n + j] = a5; }
+                if (6u < cnt) { b_vecs[(sym0 + 6u) * n + j] = a6; }
             }
-            if (0u < cnt) { b_vecs[(sym0 + 0u) * n + j] = a0; }
-            if (1u < cnt) { b_vecs[(sym0 + 1u) * n + j] = a1; }
-            if (2u < cnt) { b_vecs[(sym0 + 2u) * n + j] = a2; }
-            if (3u < cnt) { b_vecs[(sym0 + 3u) * n + j] = a3; }
-            if (4u < cnt) { b_vecs[(sym0 + 4u) * n + j] = a4; }
-            if (5u < cnt) { b_vecs[(sym0 + 5u) * n + j] = a5; }
-            if (6u < cnt) { b_vecs[(sym0 + 6u) * n + j] = a6; }
             j = j + 64u;
         }
     }

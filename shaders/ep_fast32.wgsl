@@ -1,11 +1,13 @@
 // Wave32-Native Bank-Conflict-Free LDS Cholesky Expectation Propagation (N <= 32).
 //
-// Key speedups over `ep_gpu.wgsl` (64-thread):
-//   - `@workgroup_size(32)`: 1 single AMD RDNA Wave32 / NVIDIA Warp (zero cross-wave barrier stalls).
-//   - Pins `gamma_w * G` ONCE into LDS (`s_g`, stride 33 -> ZERO global VRAM reads during EP iters!).
-//   - Stride-33 padded `s_l[1056]` (4.2 KB) eliminates all 32-way LDS bank conflicts during Cholesky & inv!
-//   - Total LDS ~9.5 KB -> up to 6 concurrent workgroups per RDNA 4 CU!
-//   - Single-pass shifted PAM posterior mean & variance (2x fewer exp() calls) + uniform early exit.
+// Min-maxed single-Wave32 (`@workgroup_size(32)`, 9.6 KB LDS -> 6 WGs/CU on AMD RDNA 4):
+//   - Pins `gamma_w * G` ONCE into stride-33 bank-conflict-free LDS (`ZERO` VRAM reads during iters!).
+//   - Gauss-folded 1-barrier-per-step Cholesky (`inverseSqrt` delayed scaling): balances every lower-triangle
+//     Schur update 100% evenly across all 32 lanes (2x fewer FMAs/thread, 3x fewer barriers, zero divisions!).
+//   - 1-barrier-per-step Forward & Backward substitution with zero divisions (`s_inv_d`).
+//   - 2-Level Block-Recursive `L^-1` using the unused strict upper triangle & top-right block of `s_l`
+//     (zero extra LDS, 2x fewer FMAs/thread, only 2 barriers vs 64!).
+//   - Single-pass shifted PAM posterior mean & variance + single-barrier convergence check + fast LLR clamp.
 
 struct EpParams {
     m: u32,
@@ -26,17 +28,16 @@ struct EpParams {
 
 // ~9.6 KB total LDS (stride 33 eliminates all 32-way LDS bank conflicts!)
 var<workgroup> s_g: array<f32, 1056>;      // 4.2 KB: cached gamma_w * G
-var<workgroup> s_l: array<f32, 1056>;      // 4.2 KB: in-place Q -> L -> L^-1
+var<workgroup> s_l: array<f32, 1056>;      // 4.2 KB: Q -> L (lower) & block-recursive L^-1 (in-place!)
 var<workgroup> s_bvec: array<f32, 32>;
 var<workgroup> s_ep_lam: array<f32, 32>;
 var<workgroup> s_ep_gam: array<f32, 32>;
 var<workgroup> s_rhs: array<f32, 32>;
 var<workgroup> s_mu: array<f32, 32>;
 var<workgroup> s_mu_prev: array<f32, 32>;
-var<workgroup> s_row_tmp: array<f32, 32>;
+var<workgroup> s_inv_d: array<f32, 32>;
 var<workgroup> s_tcav: array<f32, 32>;
 var<workgroup> s_taucav: array<f32, 32>;
-var<workgroup> s_inv_diag: f32;
 var<workgroup> s_max_diff: array<f32, 32>;
 var<workgroup> s_done: u32;
 
@@ -81,6 +82,7 @@ fn ep_detect_fast32(
     let sym = wg_id.x;
     let tid = lid.x;
     let n = params.n;
+    let half = n >> 1u;
     let valid = sym < params.num_symbols;
     let ch = select(0u, sym / params.syms_per_channel, valid);
     let g_base = ch * n * n;
@@ -95,7 +97,6 @@ fn ep_detect_fast32(
     let total_g = n * n;
     let vp_floor = 0.035 * pam_dmin2(cid);
 
-    // Load gamma_w * G ONCE into bank-conflict-free LDS (zero VRAM reads during iterations!)
     if (valid) {
         var idx = tid;
         loop {
@@ -124,7 +125,7 @@ fn ep_detect_fast32(
             break;
         }
 
-        // 1. Copy lower triangle of cached gamma_w * G + diag(Lambda) into s_l (pure LDS!)
+        // 1. Copy lower triangle of cached gamma_w * G + diag(Lambda) into s_l
         if (valid && tid < n) {
             let row_off = tid * 33u;
             for (var c: u32 = 0u; c <= tid; c = c + 1u) {
@@ -135,81 +136,162 @@ fn ep_detect_fast32(
         }
         workgroupBarrier();
 
-        // 2. Parallel In-Place Cholesky Q = L L^T in bank-conflict-free LDS
+        // 2. Gauss-Folded 1-Barrier-Per-Step Cholesky Q = L L^T (100% Wave32 load balance!)
         for (var k: u32 = 0u; k < n; k = k + 1u) {
-            if (valid && tid == 0u) {
-                let lkk = sqrt(max(s_l[k * 33u + k], 1e-8));
-                s_l[k * 33u + k] = lkk;
-                s_inv_diag = 1.0 / lkk;
-            }
-            workgroupBarrier();
-
-            if (valid && tid > k && tid < n) {
-                s_l[tid * 33u + k] = s_l[tid * 33u + k] * s_inv_diag;
-            }
-            workgroupBarrier();
-
-            if (valid && tid > k && tid < n) {
-                let row_i = tid * 33u;
-                let lik = s_l[row_i + k];
-                for (var j: u32 = k + 1u; j <= tid; j = j + 1u) {
-                    s_l[row_i + j] = fma(-lik, s_l[j * 33u + k], s_l[row_i + j]);
+            if (valid) {
+                let akk = max(s_l[k * 33u + k], 1e-8);
+                let inv_k = inverseSqrt(akk);
+                if (tid == 0u) {
+                    s_inv_d[k] = inv_k;
+                }
+                let rem = (n - 1u) - k;
+                if (rem > 0u) {
+                    let inv_akk = inv_k * inv_k;
+                    let tri = (rem * (rem + 1u)) >> 1u;
+                    let row_w = rem + 1u;
+                    let inv_rw = 1.0 / f32(row_w);
+                    var u = tid;
+                    loop {
+                        if (u >= tri) { break; }
+                        var fr = u32(f32(u) * inv_rw);
+                        if ((fr + 1u) * row_w <= u) { fr = fr + 1u; }
+                        let fc = u - fr * row_w;
+                        let fold = fc > fr;
+                        let a = select(fr, (rem - 1u) - fr, fold);
+                        let b = select(fc, rem - fc, fold);
+                        let i = k + 1u + a;
+                        let j = k + 1u + b;
+                        let lik = s_l[i * 33u + k];
+                        let ljk = s_l[j * 33u + k];
+                        s_l[i * 33u + j] = fma(-lik * inv_akk, ljk, s_l[i * 33u + j]);
+                        u = u + 32u;
+                    }
                 }
             }
             workgroupBarrier();
         }
 
-        // 3. Forward substitution L y = rhs, then backward substitution L^T mu = y
-        for (var k: u32 = 0u; k < n; k = k + 1u) {
-            if (valid && tid == 0u) {
-                s_rhs[k] = s_rhs[k] / s_l[k * 33u + k];
+        // Finalize lower-triangular L = A_col * inv_d[k] in 1 balanced pass
+        if (valid) {
+            let tri_n = (n * (n + 1u)) >> 1u;
+            let row_w = n + 1u;
+            let inv_rw = 1.0 / f32(row_w);
+            var u = tid;
+            loop {
+                if (u >= tri_n) { break; }
+                var fr = u32(f32(u) * inv_rw);
+                if ((fr + 1u) * row_w <= u) { fr = fr + 1u; }
+                let fc = u - fr * row_w;
+                let fold = fc > fr;
+                let i = select(fr, (n - 1u) - fr, fold);
+                let k = select(fc, n - fc, fold);
+                s_l[i * 33u + k] = s_l[i * 33u + k] * s_inv_d[k];
+                u = u + 32u;
             }
-            workgroupBarrier();
-            if (valid && tid > k && tid < n) {
-                s_rhs[tid] = fma(-s_l[tid * 33u + k], s_rhs[k], s_rhs[tid]);
+        }
+        workgroupBarrier();
+
+        // 3. 1-Barrier-Per-Step Forward (L y = rhs) & Backward (L^T mu = y) substitution (ZERO divisions!)
+        for (var k: u32 = 0u; k < n; k = k + 1u) {
+            if (valid && tid >= k && tid < n) {
+                let yk = s_rhs[k] * s_inv_d[k];
+                if (tid == k) {
+                    s_rhs[k] = yk;
+                } else {
+                    s_rhs[tid] = fma(-s_l[tid * 33u + k], yk, s_rhs[tid]);
+                }
             }
             workgroupBarrier();
         }
         for (var rk: u32 = 0u; rk < n; rk = rk + 1u) {
             let k = (n - 1u) - rk;
-            if (valid && tid == 0u) {
-                s_mu[k] = s_rhs[k] / s_l[k * 33u + k];
-            }
-            workgroupBarrier();
-            if (valid && tid < k) {
-                s_rhs[tid] = fma(-s_l[k * 33u + tid], s_mu[k], s_rhs[tid]);
-            }
-            workgroupBarrier();
-        }
-
-        // 4. In-Place Lower-Triangular Inversion L -> L^-1
-        for (var i: u32 = 0u; i < n; i = i + 1u) {
-            if (valid && tid < i) {
-                var sum = 0.0;
-                let row_i = i * 33u;
-                for (var k: u32 = tid; k < i; k = k + 1u) {
-                    sum = fma(s_l[row_i + k], s_l[k * 33u + tid], sum);
+            if (valid && tid <= k) {
+                let mk = s_rhs[k] * s_inv_d[k];
+                if (tid == k) {
+                    s_mu[k] = mk;
+                } else {
+                    s_rhs[tid] = fma(-s_l[k * 33u + tid], mk, s_rhs[tid]);
                 }
-                s_row_tmp[tid] = -sum / s_l[row_i + i];
-            }
-            workgroupBarrier();
-
-            if (valid && tid < i) {
-                s_l[i * 33u + tid] = s_row_tmp[tid];
-            }
-            if (valid && tid == i) {
-                s_l[i * 33u + i] = 1.0 / s_l[i * 33u + i];
             }
             workgroupBarrier();
         }
+
+        // 4. 2-Level Block-Recursive Lower-Triangular Inversion L -> L^-1 (ZERO extra LDS, 2 barriers!)
+        //    Step 4a: Invert BOTH half x half diagonal blocks L_11 (tid < half) & L_22 (tid >= half)
+        //             simultaneously into the strict upper triangles of [0..half, 0..half] and [half..n, half..n].
+        var diag_sig2 = 0.0;
+        if (valid && tid < n) {
+            let x_diag = s_inv_d[tid];
+            diag_sig2 = x_diag * x_diag;
+            let end_row = select(n, half, tid < half);
+            let upper_row = tid * 33u;
+            for (var i: u32 = tid + 1u; i < end_row; i = i + 1u) {
+                let row_i = i * 33u;
+                var sum = s_l[row_i + tid] * x_diag;
+                for (var k: u32 = tid + 1u; k < i; k = k + 1u) {
+                    sum = fma(s_l[row_i + k], s_l[upper_row + k], sum);
+                }
+                let x_it = -sum * s_inv_d[i];
+                s_l[upper_row + i] = x_it;
+                diag_sig2 = fma(x_it, x_it, diag_sig2);
+            }
+        }
+        workgroupBarrier();
+
+        //    Step 4b: Compute T = L_21 * L_11^-1 into unused top-right block [0..half, half..n] (stored as T^T)!
+        let n_bot = n - half;
+        let rect_cnt = n_bot * half;
+        let inv_half = 1.0 / f32(max(half, 1u));
+        if (valid) {
+            var u = tid;
+            loop {
+                if (u >= rect_cnt) { break; }
+                var dr = u32(f32(u) * inv_half);
+                if ((dr + 1u) * half <= u) { dr = dr + 1u; }
+                let c = u - dr * half;   // 0 .. half - 1
+                let row_l21 = (half + dr) * 33u;
+                let col_x11 = c * 33u;
+                var sum = s_l[row_l21 + c] * s_inv_d[c];
+                for (var k: u32 = c + 1u; k < half; k = k + 1u) {
+                    sum = fma(s_l[row_l21 + k], s_l[col_x11 + k], sum);
+                }
+                // Store T[dr, c] at s_l[c * 33 + (half + dr)] (strictly inside unused top-right block!)
+                s_l[col_x11 + half + dr] = sum;
+                u = u + 32u;
+            }
+        }
+        workgroupBarrier();
+
+        //    Step 4c: Compute X_21 = -L_22^-1 * T directly into bottom-left block [half..n, 0..half]!
+        if (valid) {
+            var u = tid;
+            loop {
+                if (u >= rect_cnt) { break; }
+                var dr = u32(f32(u) * inv_half);
+                if ((dr + 1u) * half <= u) { dr = dr + 1u; }
+                let c = u - dr * half;   // 0 .. half - 1
+                let i = half + dr;
+                let t_col = c * 33u + half;
+                var sum = s_inv_d[i] * s_l[t_col + dr];
+                for (var dk: u32 = 0u; dk < dr; dk = dk + 1u) {
+                    // X_22[i, half + dk] is stored in strict upper triangle at s_l[(half + dk) * 33 + i]
+                    sum = fma(s_l[(half + dk) * 33u + i], s_l[t_col + dk], sum);
+                }
+                s_l[i * 33u + c] = -sum;
+                u = u + 32u;
+            }
+        }
+        workgroupBarrier();
 
         // 5. Per-stream diag(Q^-1), cavity, & 1-pass shifted PAM moment matching
         var diff_mu = 0.0;
         if (valid && tid < n) {
-            var sig2 = 0.0;
-            for (var i: u32 = tid; i < n; i = i + 1u) {
-                let v = s_l[i * 33u + tid];
-                sig2 = fma(v, v, sig2);
+            var sig2 = diag_sig2;
+            if (tid < half) {
+                for (var i: u32 = half; i < n; i = i + 1u) {
+                    let v = s_l[i * 33u + tid];
+                    sig2 = fma(v, v, sig2);
+                }
             }
             let lam_old = s_ep_lam[tid];
             let gam_old = s_ep_gam[tid];
@@ -222,7 +304,6 @@ fn ep_detect_fast32(
             diff_mu = abs(s_mu[tid] - s_mu_prev[tid]);
             s_mu_prev[tid] = s_mu[tid];
 
-            // Single-pass shifted PAM mean & variance (2x fewer exp() calls!)
             var max_lp = -1e30;
             var best_a = 0u;
             let half_t = -0.5 * tau_cav;
@@ -266,17 +347,14 @@ fn ep_detect_fast32(
         s_max_diff[tid] = diff_mu;
         workgroupBarrier();
 
-        var stride = 16u;
-        loop {
-            if (stride == 0u) { break; }
-            if (tid < stride) {
-                s_max_diff[tid] = max(s_max_diff[tid], s_max_diff[tid + stride]);
+        if (tid == 0u && it >= 3u) {
+            var md = 0.0;
+            for (var i: u32 = 0u; i < n; i = i + 1u) {
+                md = max(md, s_max_diff[i]);
             }
-            workgroupBarrier();
-            stride = stride >> 1u;
-        }
-        if (tid == 0u && it >= 3u && s_max_diff[0] < 1.5e-3) {
-            s_done = 1u;
+            if (md < 1.5e-3) {
+                s_done = 1u;
+            }
         }
         workgroupBarrier();
     }
@@ -309,19 +387,23 @@ fn ep_detect_fast32(
                 if (((gray_code(cid, a) >> shift) & 1u) == 1u) { m1 = max(m1, val); }
                 else { m0 = max(m0, val); }
             }
-            var s1 = 0.0;
-            var s0 = 0.0;
-            for (var a: u32 = 0u; a < pam; a = a + 1u) {
-                let diff = t_cav - pam_sym(cid, a);
-                let val = half_t * diff * diff;
-                if (((gray_code(cid, a) >> shift) & 1u) == 1u) { s1 = s1 + exp(val - m1); }
-                else { s0 = s0 + exp(val - m0); }
+            if (abs(m1 - m0) > 22.5) {
+                out_llrs[out_base + tid * bpr + b] = clamp(m1 - m0, -20.0, 20.0);
+            } else {
+                var s1 = 0.0;
+                var s0 = 0.0;
+                for (var a: u32 = 0u; a < pam; a = a + 1u) {
+                    let diff = t_cav - pam_sym(cid, a);
+                    let val = half_t * diff * diff;
+                    if (((gray_code(cid, a) >> shift) & 1u) == 1u) { s1 = s1 + exp(val - m1); }
+                    else { s0 = s0 + exp(val - m0); }
+                }
+                out_llrs[out_base + tid * bpr + b] = clamp(
+                    (m1 + log(max(s1, 1e-30))) - (m0 + log(max(s0, 1e-30))),
+                    -20.0,
+                    20.0,
+                );
             }
-            out_llrs[out_base + tid * bpr + b] = clamp(
-                (m1 + log(max(s1, 1e-30))) - (m0 + log(max(s0, 1e-30))),
-                -20.0,
-                20.0,
-            );
         }
     }
 }

@@ -1182,3 +1182,70 @@ fn gpu_3gpp_ts38212_5g_nr_bg1_and_bg2_ldpc_matches_cpu_and_recovers_punctured_bi
         );
     }
 }
+
+#[test]
+fn gpu_native_layered_qc_nr_ldpc_recovers_bg1_bg2_f32_and_i8_up_to_z384() {
+    let engine = GpuMimoEngine::new().expect("init GPU");
+    let mut rng = Rng::new(9070_38212);
+
+    // Covers all pipeline tiers (Z32, Z96, Z192, Z384_f16), both f32 and i8 inputs,
+    // exact 2*Z puncturing, zero-filler shortening, AND odd batch counts (tail lane safety).
+    for (k, n_tx, num_cw, ebno_db, tag) in [
+        (240usize, 480usize, 15usize, 3.2, "QC BG2 Z=30 odd"),
+        (640, 1280, 11, 2.8, "QC BG2 Z=72 odd"),
+        (1920, 2560, 9, 4.2, "QC BG1 Z=88 R=3/4 odd"),
+        (4096, 8192, 7, 2.5, "QC BG1 Z=192 R=1/2 odd"),
+        (8448, 16896, 5, 2.5, "QC BG1 Z=384 R=1/2 max"),
+        (8448, 9504, 5, 5.5, "QC BG1 Z=384 R=8/9 peak"),
+    ] {
+        if k > 5632 && !engine.info.has_shader_f16 {
+            continue;
+        }
+        let nr = NrLdpcCode::new(k, n_tx, NrBaseGraph::Auto);
+        let proto = nr.qc_proto();
+
+        let rate = k as f64 / n_tx as f64;
+        let sigma2 = 1.0 / (2.0 * rate * 10.0_f64.powf(ebno_db / 10.0));
+        let noise_std = sigma2.sqrt();
+
+        let mut all_info = Vec::with_capacity(num_cw * k);
+        let mut all_tx_f32 = Vec::with_capacity(num_cw * n_tx);
+        let mut all_tx_i8 = Vec::with_capacity(num_cw * n_tx);
+        for _ in 0..num_cw {
+            let info: Vec<u8> = (0..k).map(|_| rng.bit()).collect();
+            let tx = nr.encode_tx(&info);
+            for &b in &tx {
+                let x = if b == 1 { 1.0 } else { -1.0 };
+                let y = x + noise_std * rng.normal();
+                let l = (2.0 * y / sigma2) as f32;
+                all_tx_f32.push(l);
+                all_tx_i8.push((l * 4.0).round().clamp(-127.0, 127.0) as i8);
+            }
+            all_info.extend_from_slice(&info);
+        }
+
+        let res_f32 = engine
+            .decode_nr_ldpc_f32(&proto, &all_tx_f32, num_cw, 12, 0.75, false)
+            .expect("qc f32 decode");
+        assert_eq!(
+            res_f32.bits, all_info,
+            "{tag}: native QC f32 decoder failed to recover all info bits"
+        );
+        assert!(
+            res_f32.converged.iter().all(|&c| c),
+            "{tag}: native QC f32 decoder expected all codewords converged"
+        );
+
+        let res_i8 = engine
+            .decode_nr_ldpc_i8(&proto, &all_tx_i8, 0.25, num_cw, 12, 0.75, false)
+            .expect("qc i8 decode");
+        assert_eq!(
+            res_i8.bits, all_info,
+            "{tag}: native QC i8 decoder failed to recover all info bits"
+        );
+        assert!(
+            res_i8.converged.iter().all(|&c| c),
+            "{tag}: native QC i8 decoder expected all codewords converged"
+        );
+    }
+}

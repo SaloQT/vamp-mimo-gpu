@@ -11,6 +11,7 @@ use std::slice;
 use crate::constellation::Constellation;
 use crate::gpu::{GpuMimoEngine, PhyDetectorKind, PhySlotConfig, SolverBackend};
 use crate::ldpc::LdpcGraphCsr;
+use crate::nr_ldpc::{NrBaseGraph, NrQcProto};
 
 /// Opaque handle holding the compiled GPU pipelines and device queue.
 pub struct VampMimoHandle {
@@ -43,6 +44,15 @@ fn phy_detector_from_id(id: u32) -> Option<PhyDetectorKind> {
         0 => Some(PhyDetectorKind::SlotMmse),
         1 => Some(PhyDetectorKind::SlotVamp),
         2 => Some(PhyDetectorKind::Ep),
+        _ => None,
+    }
+}
+
+fn nr_bg_from_id(id: u32) -> Option<NrBaseGraph> {
+    match id {
+        0 => Some(NrBaseGraph::Auto),
+        1 => Some(NrBaseGraph::Bg1),
+        2 => Some(NrBaseGraph::Bg2),
         _ => None,
     }
 }
@@ -307,6 +317,157 @@ pub unsafe extern "C" fn vamp_mimo_decode_ldpc_batch(
     match h
         .engine
         .decode_ldpc_batch(&graph, llrs, ncw, max_iters, norm_factor, false)
+    {
+        Ok(res) => {
+            bits_out.copy_from_slice(&res.bits);
+            if !out_converged.is_null() {
+                // SAFETY: Caller guarantees `out_converged` has `num_codewords` bytes.
+                let conv_out = unsafe { slice::from_raw_parts_mut(out_converged, ncw) };
+                for (dst, &ok) in conv_out.iter_mut().zip(res.converged.iter()) {
+                    *dst = u8::from(ok);
+                }
+            }
+            if !out_compute_ms.is_null() {
+                // SAFETY: Non-null caller pointer.
+                unsafe {
+                    *out_compute_ms = res.compute_time.as_secs_f64() * 1e3;
+                }
+            }
+            0
+        }
+        Err(_) => -3,
+    }
+}
+
+/// Run batched native 3GPP TS 38.212 5G NR Layered Quasi-Cyclic LDPC decoding (`f32` LLRs).
+///
+/// Accepts compact rate-matched `in_llrs` (`[num_codewords * n_tx]`, `log(P(b=1)/P(b=0))`)
+/// directly with zero host `2*Z` / zero-filler expansion and writes decoded information bits
+/// (`[num_codewords * k]` bytes `0`/`1`) into `out_info_bits`.
+///
+/// `bg_id`: `0 = auto (TS 38.212 Sec 5.2.2)`, `1 = BG1`, `2 = BG2`.
+///
+/// # Safety
+/// `handle` must be a valid pointer from `vamp_mimo_create`, and each input/output buffer pointer
+/// must be valid for the exact element count determined by `(k, n_tx, num_codewords)`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vamp_mimo_decode_nr_ldpc_f32(
+    handle: *const VampMimoHandle,
+    bg_id: u32,
+    k: u32,
+    n_tx: u32,
+    in_llrs: *const f32,
+    num_codewords: u32,
+    max_iters: u32,
+    norm_factor: f32,
+    out_info_bits: *mut u8,
+    out_converged: *mut u8,
+    out_compute_ms: *mut f64,
+) -> i32 {
+    if handle.is_null() || in_llrs.is_null() || out_info_bits.is_null() {
+        return -1;
+    }
+    let Some(bg) = nr_bg_from_id(bg_id) else {
+        return -1;
+    };
+    let ncw = num_codewords as usize;
+    if ncw == 0 {
+        return -1;
+    }
+    let Some(proto) = NrQcProto::try_new(k as usize, n_tx as usize, bg) else {
+        return -1;
+    };
+    let total_in = ncw.saturating_mul(proto.n_tx);
+    let total_out = ncw.saturating_mul(proto.k);
+
+    // SAFETY: Caller guarantees buffer sizes match `(k, n_tx, num_codewords)`.
+    let (h, llrs, bits_out) = unsafe {
+        (
+            &*handle,
+            slice::from_raw_parts(in_llrs, total_in),
+            slice::from_raw_parts_mut(out_info_bits, total_out),
+        )
+    };
+
+    match h
+        .engine
+        .decode_nr_ldpc_f32(&proto, llrs, ncw, max_iters, norm_factor, false)
+    {
+        Ok(res) => {
+            bits_out.copy_from_slice(&res.bits);
+            if !out_converged.is_null() {
+                // SAFETY: Caller guarantees `out_converged` has `num_codewords` bytes.
+                let conv_out = unsafe { slice::from_raw_parts_mut(out_converged, ncw) };
+                for (dst, &ok) in conv_out.iter_mut().zip(res.converged.iter()) {
+                    *dst = u8::from(ok);
+                }
+            }
+            if !out_compute_ms.is_null() {
+                // SAFETY: Non-null caller pointer.
+                unsafe {
+                    *out_compute_ms = res.compute_time.as_secs_f64() * 1e3;
+                }
+            }
+            0
+        }
+        Err(_) => -3,
+    }
+}
+
+/// Run batched native 3GPP TS 38.212 5G NR Layered Quasi-Cyclic LDPC decoding (`i8` quantized LLRs).
+///
+/// Accepts compact 8-bit quantized rate-matched `in_llrs_i8` (`[num_codewords * n_tx]`, where
+/// `llr_f32 = i8 * llr_scale`, 4x less PCIe & VRAM bandwidth) and writes decoded information bits
+/// (`[num_codewords * k]` bytes `0`/`1`) into `out_info_bits`.
+///
+/// # Safety
+/// `handle` must be a valid pointer from `vamp_mimo_create`, and each input/output buffer pointer
+/// must be valid for the exact element count determined by `(k, n_tx, num_codewords)`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vamp_mimo_decode_nr_ldpc_i8(
+    handle: *const VampMimoHandle,
+    bg_id: u32,
+    k: u32,
+    n_tx: u32,
+    in_llrs_i8: *const i8,
+    llr_scale: f32,
+    num_codewords: u32,
+    max_iters: u32,
+    norm_factor: f32,
+    out_info_bits: *mut u8,
+    out_converged: *mut u8,
+    out_compute_ms: *mut f64,
+) -> i32 {
+    if handle.is_null() || in_llrs_i8.is_null() || out_info_bits.is_null() {
+        return -1;
+    }
+    let Some(bg) = nr_bg_from_id(bg_id) else {
+        return -1;
+    };
+    let ncw = num_codewords as usize;
+    if ncw == 0 || !llr_scale.is_finite() || llr_scale <= 0.0 {
+        return -1;
+    }
+    let Some(proto) = NrQcProto::try_new(k as usize, n_tx as usize, bg) else {
+        return -1;
+    };
+    let total_in = ncw.saturating_mul(proto.n_tx);
+    let total_out = ncw.saturating_mul(proto.k);
+
+    // SAFETY: Caller guarantees buffer sizes match `(k, n_tx, num_codewords)`.
+    let (h, llrs, bits_out) = unsafe {
+        (
+            &*handle,
+            slice::from_raw_parts(in_llrs_i8, total_in),
+            slice::from_raw_parts_mut(out_info_bits, total_out),
+        )
+    };
+
+    match h
+        .engine
+        .decode_nr_ldpc_i8(&proto, llrs, llr_scale, ncw, max_iters, norm_factor, false)
     {
         Ok(res) => {
             bits_out.copy_from_slice(&res.bits);

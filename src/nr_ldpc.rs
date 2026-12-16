@@ -14,11 +14,228 @@ use crate::nr_ldpc_tables::{BG1_EDGES, BG2_EDGES, LIFTING_SETS};
 type ProtoEdge = (u8, u8, [u16; 8]);
 
 /// 3GPP TS 38.212 LDPC Base Graph selector.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NrBaseGraph {
     Auto,
     Bg1,
     Bg2,
+}
+
+/// Compact 3GPP TS 38.212 Quasi-Cyclic protograph descriptor for native layered GPU LDPC decoding.
+///
+/// Packs only the core base-graph edges (`col_b < k_b_info + 4`) into `proto_u32`:
+/// `[row_ptr[0..=m_b_used] | (col_b | (shift << 8)) ...]`. Extension rows `r_b >= 4` carry their
+/// implicit degree-1 identity parity column `c_ext = k_b_info + r_b` (shift `0`).
+#[derive(Debug, Clone)]
+pub struct NrQcProto {
+    pub bg: NrBaseGraph,
+    pub k: usize,
+    pub n_tx: usize,
+    pub z: usize,
+    pub i_ls: usize,
+    pub k_b_info: usize,
+    pub k_ldpc: usize,
+    pub n_core: usize,
+    pub m_b_used: usize,
+    /// Packed row+col protograph:
+    /// `[row_ptr[0..=m_b] | row_edges (col_b | sh<<8) | col_ptr[0..=n_core] | col_edges (r_b | j<<8 | inv_sh<<16)]`
+    pub proto_u32: Vec<u32>,
+    pub off_col_ptr: u32,
+    pub off_col_edges: u32,
+}
+
+impl NrQcProto {
+    /// Fallible 3GPP TS 38.212 QC protograph constructor (panic-free for FFI / Python callers).
+    pub fn try_new(k: usize, n_tx: usize, bg_choice: NrBaseGraph) -> Option<Self> {
+        if k == 0 || n_tx < k || k > 8448 {
+            return None;
+        }
+        let rate = k as f64 / n_tx as f64;
+        let bg = match bg_choice {
+            NrBaseGraph::Auto => {
+                if k <= 292 || (k <= 3824 && rate <= 0.67) || rate <= 0.25 {
+                    NrBaseGraph::Bg2
+                } else {
+                    NrBaseGraph::Bg1
+                }
+            }
+            other => other,
+        };
+        let k_b_sel = match bg {
+            NrBaseGraph::Bg1 => 22,
+            NrBaseGraph::Bg2 => {
+                if k > 640 {
+                    10
+                } else if k > 560 {
+                    9
+                } else if k > 192 {
+                    8
+                } else {
+                    6
+                }
+            }
+            NrBaseGraph::Auto => unreachable!(),
+        };
+        let mut best_z = usize::MAX;
+        for set in LIFTING_SETS {
+            for &z in set {
+                if k_b_sel * z >= k && z < best_z {
+                    best_z = z;
+                }
+            }
+        }
+        if best_z == usize::MAX || k <= 2 * best_z {
+            return None;
+        }
+        Some(Self::new(k, n_tx, bg))
+    }
+
+    /// Construct a compact 3GPP TS 38.212 QC protograph without building the lifted CSR graph.
+    pub fn new(k: usize, n_tx: usize, bg_choice: NrBaseGraph) -> Self {
+        assert!(k > 0 && n_tx >= k, "Require 0 < k <= n_tx");
+        let rate = k as f64 / n_tx as f64;
+        let bg = match bg_choice {
+            NrBaseGraph::Auto => {
+                if k <= 292 || (k <= 3824 && rate <= 0.67) || rate <= 0.25 {
+                    NrBaseGraph::Bg2
+                } else {
+                    NrBaseGraph::Bg1
+                }
+            }
+            other => other,
+        };
+
+        let (k_b_sel, k_b_info, m_b_max, edges): (usize, usize, usize, &[ProtoEdge]) = match bg {
+            NrBaseGraph::Bg1 => (22, 22, 46, BG1_EDGES),
+            NrBaseGraph::Bg2 => {
+                let kb = if k > 640 {
+                    10
+                } else if k > 560 {
+                    9
+                } else if k > 192 {
+                    8
+                } else {
+                    6
+                };
+                (kb, 10, 42, BG2_EDGES)
+            }
+            NrBaseGraph::Auto => unreachable!(),
+        };
+
+        let mut best_z = usize::MAX;
+        let mut best_ils = 0usize;
+        for (ils, set) in LIFTING_SETS.iter().enumerate() {
+            for &z in *set {
+                if k_b_sel * z >= k && z < best_z {
+                    best_z = z;
+                    best_ils = ils;
+                }
+            }
+        }
+        assert!(
+            best_z != usize::MAX,
+            "Information block length k={k} exceeds max 5G NR codeblock size"
+        );
+        let z = best_z;
+        let i_ls = best_ils;
+        let k_ldpc = k_b_info * z;
+        let punctured_prefix = 2 * z;
+        assert!(
+            k > punctured_prefix,
+            "k={k} must exceed 2*Z={} (use larger k or explicit BG)",
+            punctured_prefix
+        );
+
+        let sys_tx = k - punctured_prefix;
+        let n_par_tx = n_tx - sys_tx;
+        let m_b_used = n_par_tx.div_ceil(z).clamp(4, m_b_max);
+        let n_core = k_b_info + 4;
+
+        let mut row_edges: Vec<Vec<(u8, u16)>> = vec![Vec::new(); m_b_used];
+        let mut ext_seen = vec![false; m_b_used];
+        for &(rb, cb, ref shifts) in edges {
+            let r_blk = rb as usize;
+            let c_blk = cb as usize;
+            if r_blk >= m_b_used || c_blk >= k_b_info + m_b_used {
+                continue;
+            }
+            let sh = ((shifts[i_ls] as usize) % z) as u16;
+            if c_blk < n_core {
+                row_edges[r_blk].push((cb, sh));
+            } else {
+                assert!(
+                    r_blk >= 4 && c_blk == k_b_info + r_blk && sh == 0,
+                    "Unexpected non-core 3GPP edge (r={r_blk}, c={c_blk}, sh={sh})"
+                );
+                ext_seen[r_blk] = true;
+            }
+        }
+        for (r_blk, &seen) in ext_seen.iter().enumerate().skip(4) {
+            assert!(seen, "Missing extension diagonal edge at row {r_blk}");
+        }
+
+        let mut proto_u32 = Vec::with_capacity(m_b_used + 1 + n_core + 1 + 640);
+        proto_u32.resize(m_b_used + 1, 0u32);
+        let mut col_edges: Vec<Vec<u32>> = vec![Vec::new(); n_core];
+        let mut edge_count = 0u32;
+        for (r_blk, edges_r) in row_edges.iter_mut().enumerate() {
+            assert!(
+                r_blk < 4 || edges_r.len() <= 9,
+                "Extension row {r_blk} core degree {} exceeds 9",
+                edges_r.len()
+            );
+            edges_r.sort_unstable_by_key(|&(c, _)| c);
+            proto_u32[r_blk] = edge_count;
+            for (j_in_row, &(cb, sh)) in edges_r.iter().enumerate() {
+                proto_u32.push((cb as u32) | ((sh as u32) << 8));
+                let inv_sh = if sh == 0 {
+                    0u32
+                } else {
+                    (z - sh as usize) as u32
+                };
+                col_edges[cb as usize]
+                    .push((r_blk as u32) | ((j_in_row as u32) << 8) | (inv_sh << 16));
+                edge_count += 1;
+            }
+        }
+        proto_u32[m_b_used] = edge_count;
+
+        let off_col_ptr = proto_u32.len() as u32;
+        let off_col_edges = off_col_ptr + (n_core as u32) + 1;
+        proto_u32.resize(off_col_edges as usize, 0u32);
+        let mut col_e_cnt = 0u32;
+        for (cb, celist) in col_edges.iter().enumerate() {
+            proto_u32[off_col_ptr as usize + cb] = col_e_cnt;
+            proto_u32.extend_from_slice(celist);
+            col_e_cnt += celist.len() as u32;
+        }
+        proto_u32[off_col_ptr as usize + n_core] = col_e_cnt;
+
+        Self {
+            bg,
+            k,
+            n_tx,
+            z,
+            i_ls,
+            k_b_info,
+            k_ldpc,
+            n_core,
+            m_b_used,
+            proto_u32,
+            off_col_ptr,
+            off_col_edges,
+        }
+    }
+
+    /// Cache key uniquely identifying this base-graph + lifting + active-row configuration.
+    pub fn cache_key(&self) -> (u8, usize, usize, usize, usize) {
+        let bg_id = match self.bg {
+            NrBaseGraph::Bg1 => 1,
+            NrBaseGraph::Bg2 => 2,
+            NrBaseGraph::Auto => 0,
+        };
+        (bg_id, self.k, self.n_tx, self.z, self.m_b_used)
+    }
 }
 
 /// Complete 3GPP TS 38.212 5G NR QC-LDPC code instance (encoder + pruned GPU/CPU decoder graph).
@@ -296,6 +513,11 @@ impl NrLdpcCode {
         }
 
         cw
+    }
+
+    /// Return the compact Quasi-Cyclic protograph descriptor for native layered GPU decoding.
+    pub fn qc_proto(&self) -> NrQcProto {
+        NrQcProto::new(self.k, self.n_tx, self.bg)
     }
 
     /// Encode `info_bits` (`len == k`) into the exact 3GPP TS 38.212 transmitted codeword

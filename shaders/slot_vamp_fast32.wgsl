@@ -140,19 +140,23 @@ fn write_sym_llrs(
             if (((gray_code(cid, a) >> shift) & 1u) == 1u) { m1 = max(m1, val); }
             else { m0 = max(m0, val); }
         }
-        var s1 = 0.0;
-        var s0 = 0.0;
-        for (var a: u32 = 0u; a < pam; a = a + 1u) {
-            let diff = r1v - pam_sym(cid, a);
-            let val = half_p * diff * diff;
-            if (((gray_code(cid, a) >> shift) & 1u) == 1u) { s1 = s1 + exp(val - m1); }
-            else { s0 = s0 + exp(val - m0); }
+        if (abs(m1 - m0) > 22.5) {
+            out_llrs[out_base + j * bpr + b] = clamp(m1 - m0, -20.0, 20.0);
+        } else {
+            var s1 = 0.0;
+            var s0 = 0.0;
+            for (var a: u32 = 0u; a < pam; a = a + 1u) {
+                let diff = r1v - pam_sym(cid, a);
+                let val = half_p * diff * diff;
+                if (((gray_code(cid, a) >> shift) & 1u) == 1u) { s1 = s1 + exp(val - m1); }
+                else { s0 = s0 + exp(val - m0); }
+            }
+            out_llrs[out_base + j * bpr + b] = clamp(
+                (m1 + log(max(s1, 1e-30))) - (m0 + log(max(s0, 1e-30))),
+                -20.0,
+                20.0,
+            );
         }
-        out_llrs[out_base + j * bpr + b] = clamp(
-            (m1 + log(max(s1, 1e-30))) - (m0 + log(max(s0, 1e-30))),
-            -20.0,
-            20.0,
-        );
     }
 }
 
@@ -303,21 +307,21 @@ fn slot_vamp_fast32(
             }
             workgroupBarrier();
 
-            var stride = 16u;
-            loop {
-                if (stride == 0u) { break; }
-                if (tid < stride) {
-                    for (var s: u32 = 0u; s < 7u; s = s + 1u) {
-                        let base = s * 32u;
-                        s_red[base + tid] = s_red[base + tid] + s_red[base + tid + stride];
-                    }
-                }
-                workgroupBarrier();
-                stride = stride >> 1u;
+            // 2-barrier 4-way chunked reduction across all 7 symbols (saves 4 barriers/iter!)
+            if (tid < 28u) {
+                let sym_i = tid >> 2u;
+                let ch_i = tid & 3u;
+                let base = sym_i * 32u + ch_i * 8u;
+                let ps = s_red[base] + s_red[base + 1u] + s_red[base + 2u] + s_red[base + 3u]
+                    + s_red[base + 4u] + s_red[base + 5u] + s_red[base + 6u] + s_red[base + 7u];
+                s_red[sym_i * 32u + ch_i] = ps;
             }
+            workgroupBarrier();
 
             if (tile_active && tid < 7u && s_done[tid] == 0u) {
-                let b2 = clamp(s_red[tid * 32u] / f32(n), 1e-6, 1.0 - 1e-6);
+                let base = tid * 32u;
+                let tot = s_red[base] + s_red[base + 1u] + s_red[base + 2u] + s_red[base + 3u];
+                let b2 = clamp(tot / f32(n), 1e-6, 1.0 - 1e-6);
                 s_b2[tid] = b2;
                 let g1_raw = clamp(s_g2[tid] * b2 / (1.0 - b2), 1e-5, 1e6);
                 s_g1[tid] = select(g1_raw, damp * g1_raw + (1.0 - damp) * s_g1[tid], it > 0u);
@@ -406,21 +410,20 @@ fn slot_vamp_fast32(
             }
             workgroupBarrier();
 
-            stride = 16u;
-            loop {
-                if (stride == 0u) { break; }
-                if (tid < stride) {
-                    for (var s: u32 = 0u; s < 7u; s = s + 1u) {
-                        let base = s * 32u;
-                        s_red[base + tid] = s_red[base + tid] + s_red[base + tid + stride];
-                    }
-                }
-                workgroupBarrier();
-                stride = stride >> 1u;
+            if (tid < 28u) {
+                let sym_i = tid >> 2u;
+                let ch_i = tid & 3u;
+                let base = sym_i * 32u + ch_i * 8u;
+                let ps = s_red[base] + s_red[base + 1u] + s_red[base + 2u] + s_red[base + 3u]
+                    + s_red[base + 4u] + s_red[base + 5u] + s_red[base + 6u] + s_red[base + 7u];
+                s_red[sym_i * 32u + ch_i] = ps;
             }
+            workgroupBarrier();
 
             if (tile_active && tid < 7u && s_done[tid] == 0u) {
-                let raw_avg_var = s_red[tid * 32u] / f32(n);
+                let base = tid * 32u;
+                let tot = s_red[base] + s_red[base + 1u] + s_red[base + 2u] + s_red[base + 3u];
+                let raw_avg_var = tot / f32(n);
                 let avg_var = max(raw_avg_var, avg_var_floor);
                 let a1 = clamp(s_g1[tid] * avg_var, 1e-4, 1.0 - 1e-4);
                 s_b2[tid] = a1;
@@ -463,20 +466,19 @@ fn slot_vamp_fast32(
             }
             workgroupBarrier();
 
-            stride = 16u;
-            loop {
-                if (stride == 0u) { break; }
-                if (tid < stride) {
-                    for (var s: u32 = 0u; s < 7u; s = s + 1u) {
-                        let base = s * 32u;
-                        s_red[base + tid] = s_red[base + tid] + s_red[base + tid + stride];
-                    }
-                }
-                workgroupBarrier();
-                stride = stride >> 1u;
+            if (tid < 28u) {
+                let sym_i = tid >> 2u;
+                let ch_i = tid & 3u;
+                let base = sym_i * 32u + ch_i * 8u;
+                let ps = s_red[base] + s_red[base + 1u] + s_red[base + 2u] + s_red[base + 3u]
+                    + s_red[base + 4u] + s_red[base + 5u] + s_red[base + 6u] + s_red[base + 7u];
+                s_red[sym_i * 32u + ch_i] = ps;
             }
+            workgroupBarrier();
             if (tile_active && tid < 7u && it >= 2u && s_done[tid] == 0u) {
-                if (s_red[tid * 32u] < 1e-5 * f32(n)) {
+                let base = tid * 32u;
+                let tot = s_red[base] + s_red[base + 1u] + s_red[base + 2u] + s_red[base + 3u];
+                if (tot < 1e-5 * f32(n)) {
                     s_done[tid] = 2u;
                 }
             }
@@ -525,21 +527,19 @@ fn slot_vamp_fast32(
                 }
                 workgroupBarrier();
 
-                stride = 16u;
-                loop {
-                    if (stride == 0u) { break; }
-                    if (tid < stride) {
-                        for (var s: u32 = 0u; s < 7u; s = s + 1u) {
-                            let base = s * 32u;
-                            s_red[base + tid] = s_red[base + tid] + s_red[base + tid + stride];
-                        }
-                    }
-                    workgroupBarrier();
-                    stride = stride >> 1u;
+                if (tid < 28u) {
+                    let sym_i = tid >> 2u;
+                    let ch_i = tid & 3u;
+                    let base = sym_i * 32u + ch_i * 8u;
+                    let ps = s_red[base] + s_red[base + 1u] + s_red[base + 2u] + s_red[base + 3u]
+                        + s_red[base + 4u] + s_red[base + 5u] + s_red[base + 6u] + s_red[base + 7u];
+                    s_red[sym_i * 32u + ch_i] = ps;
                 }
+                workgroupBarrier();
 
                 if (tile_active && tid < 7u) {
-                    let q_val = s_red[tid * 32u];
+                    let base = tid * 32u;
+                    let q_val = s_red[base] + s_red[base + 1u] + s_red[base + 2u] + s_red[base + 3u];
                     if (tid < tile_cnt && (it == 0u || (s_done[tid] != 1u && q_val < s_best_q[tid]))) {
                         s_best_q[tid] = q_val;
                         s_best_g1[tid] = s_g1[tid];

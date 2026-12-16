@@ -150,11 +150,12 @@ def main() -> None:
             ("5G NR BG2 (K=640,  N=1280, R=1/2)", 640, 1280, 1024, 2.5),
             ("5G NR BG1 (K=1920, N=2560, R=3/4)", 1920, 2560, 512, 3.8),
             ("5G NR BG1 (K=4096, N=8192, R=1/2)", 4096, 8192, 256, 2.0),
+            ("5G NR BG1 (K=8448, N=16896,R=1/2)", 8448, 16896, 128, 2.0),
         ]:
             enc = LDPC5GEncoder(k=k, n=n_tx)
             dec_bp = LDPC5GDecoder(enc, cn_update="boxplus-phi", num_iter=25, hard_out=True, return_infobits=True)
             dec_ms = LDPC5GDecoder(enc, cn_update="minsum", num_iter=25, hard_out=True, return_infobits=True)
-            dec_gpu = SionnaGpuLdpcDecoder(enc, max_iters=25, norm_factor=0.75, engine=eng)
+            dec_gpu = SionnaGpuLdpcDecoder(enc, max_iters=12, norm_factor=0.75, engine=eng)
 
             u_np = rng.integers(0, 2, size=(num_cw, k), dtype=np.uint8)
             with torch.no_grad():
@@ -193,7 +194,7 @@ def main() -> None:
             mbps_wall = (num_cw * k / 1e6) / (gpu_wall_ms / 1e3)
 
             print(
-                f"\n  {label} | Z={enc.z}, bg={enc._bg}, graph=({dec_gpu.graph.m}x{dec_gpu.graph.n}, E={dec_gpu.graph.num_edges}) | {num_cw} pkts @ {ebno_db} dB:"
+                f"\n  {label} | Z={enc.z}, bg={enc._bg}, native Layered QC-LDPC | {num_cw} pkts @ {ebno_db} dB:"
             )
             print(f"    Sionna LDPC5G boxplus-phi (CPU): {bp_cpu_ms:8.2f} ms | BLER={bler_bp:5.2f}%")
             print(f"    Sionna LDPC5G minsum      (CPU): {ms_cpu_ms:8.2f} ms | BLER={bler_ms:5.2f}%")

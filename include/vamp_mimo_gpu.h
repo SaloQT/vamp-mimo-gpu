@@ -90,6 +90,46 @@ int32_t vamp_mimo_decode_ldpc_batch(
 );
 
 /*
+ * Native 3GPP TS 38.212 5G NR Layered Quasi-Cyclic LDPC decoder (BG1 & BG2, float32 LLRs).
+ * Accepts compact rate-matched in_llrs ([num_codewords * n_tx], log(P(b=1)/P(b=0))) directly
+ * with zero host 2*Z / filler expansion and writes decoded info bits ([num_codewords * k]).
+ * bg_id: 0 = auto (TS 38.212 Sec 5.2.2), 1 = BG1, 2 = BG2.
+ */
+int32_t vamp_mimo_decode_nr_ldpc_f32(
+    const VampMimoHandle* handle,
+    uint32_t bg_id,
+    uint32_t k,
+    uint32_t n_tx,
+    const float* in_llrs,
+    uint32_t num_codewords,
+    uint32_t max_iters,
+    float norm_factor,
+    uint8_t* out_info_bits,
+    uint8_t* out_converged,
+    double* out_compute_ms
+);
+
+/*
+ * Native 3GPP TS 38.212 5G NR Layered Quasi-Cyclic LDPC decoder (BG1 & BG2, 8-bit int8 LLRs).
+ * Accepts compact 8-bit quantized rate-matched in_llrs_i8 (llr_f32 = i8 * llr_scale, 4x less
+ * PCIe & VRAM bandwidth) and writes decoded info bits ([num_codewords * k]).
+ */
+int32_t vamp_mimo_decode_nr_ldpc_i8(
+    const VampMimoHandle* handle,
+    uint32_t bg_id,
+    uint32_t k,
+    uint32_t n_tx,
+    const int8_t* in_llrs_i8,
+    float llr_scale,
+    uint32_t num_codewords,
+    uint32_t max_iters,
+    float norm_factor,
+    uint8_t* out_info_bits,
+    uint8_t* out_converged,
+    double* out_compute_ms
+);
+
+/*
  * Batched GPU OFDM DMRS Channel Estimator (Orthogonal DFT LS + Frequency Wiener/LMMSE or Linear).
  * All complex buffers use interleaved [re, im] float32 layout (binary-compatible with complex64).
  * out_h_est_c and out_a_est_real may individually be NULL.

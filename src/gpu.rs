@@ -15,6 +15,7 @@ use wgpu::util::DeviceExt;
 
 use crate::constellation::Constellation;
 use crate::ldpc::LdpcGraphCsr;
+use crate::nr_ldpc::NrQcProto;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -105,6 +106,27 @@ struct LdpcParams {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct NrQcParams {
+    z: u32,
+    k: u32,
+    k_ldpc: u32,
+    n_tx: u32,
+    n_core: u32,
+    m_b: u32,
+    num_codewords: u32,
+    max_iters: u32,
+    norm_factor: f32,
+    llr_scale: f32,
+    input_mode: u32,
+    words_per_cw: u32,
+    off_col_ptr: u32,
+    off_col_edges: u32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct ChestParams {
     m_rx: u32,
     n_tx: u32,
@@ -137,6 +159,7 @@ pub struct GpuInfo {
     pub device_type: String,
     pub max_storage_binding_mb: u64,
     pub max_workgroup_storage_kb: u32,
+    pub has_shader_f16: bool,
 }
 
 /// Output + detailed wall-clock breakdown of a batched GPU detection run.
@@ -270,6 +293,42 @@ pub enum SolverBackend {
     EigenVamp,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NrQcPipeKind {
+    Z32,
+    Z128,
+    Z256,
+    Pk2Z32,
+    Pk2Z96,
+    Pk2Z192,
+    Pk2Z256,
+    F16Z384,
+}
+
+type NrQcProtoKey = (u8, usize, usize, usize, usize);
+type NrQcBindGroupKey = (NrQcPipeKind, NrQcProtoKey, usize, usize, usize, usize);
+
+/// Persistent cached GPU buffers & bind group for zero-reallocation native 5G NR QC-LDPC decoding.
+#[derive(Default)]
+struct NrQcBufferCache {
+    proto_key: Option<NrQcProtoKey>,
+    proto_buf: Option<wgpu::Buffer>,
+    params_buf: Option<wgpu::Buffer>,
+    llr_byte_cap: usize,
+    llr_buf: Option<wgpu::Buffer>,
+    llr_upload_staging: Option<wgpu::Buffer>,
+    bits_cap: usize,
+    out_bits_buf: Option<wgpu::Buffer>,
+    bits_staging: Option<wgpu::Buffer>,
+    conv_cap: usize,
+    out_conv_buf: Option<wgpu::Buffer>,
+    conv_staging: Option<wgpu::Buffer>,
+    c2v_byte_cap: usize,
+    g_c2v_buf: Option<wgpu::Buffer>,
+    bg_key: Option<NrQcBindGroupKey>,
+    bind_group: Option<wgpu::BindGroup>,
+}
+
 /// Persistent cached GPU buffers for zero-reallocation LDPC decoding (Python / Sionna / C ABI).
 #[derive(Default)]
 struct LdpcBufferCache {
@@ -292,16 +351,38 @@ struct LdpcBufferCache {
 }
 
 fn unpack_ldpc_bits(packed: &[u32], num_codewords: usize, n: usize) -> Vec<u8> {
+    const BYTE_LUT: [[u8; 8]; 256] = {
+        let mut lut = [[0u8; 8]; 256];
+        let mut v = 0usize;
+        while v < 256 {
+            let mut b = 0usize;
+            while b < 8 {
+                lut[v][b] = ((v >> b) & 1) as u8;
+                b += 1;
+            }
+            v += 1;
+        }
+        lut
+    };
     let words_per_cw = n.div_ceil(32);
     let mut bits = vec![0u8; num_codewords * n];
+    let full_words = n / 32;
+    let rem_bits = n % 32;
     for cw in 0..num_codewords {
         let src = &packed[cw * words_per_cw..(cw + 1) * words_per_cw];
         let dst = &mut bits[cw * n..(cw + 1) * n];
-        for (w_idx, &word) in src.iter().enumerate() {
-            let v0 = w_idx * 32;
-            let cnt = (n - v0).min(32);
-            for b in 0..cnt {
-                dst[v0 + b] = ((word >> b) & 1) as u8;
+        for (w_idx, &word) in src[..full_words].iter().enumerate() {
+            let off = w_idx * 32;
+            dst[off..off + 8].copy_from_slice(&BYTE_LUT[(word & 0xFF) as usize]);
+            dst[off + 8..off + 16].copy_from_slice(&BYTE_LUT[((word >> 8) & 0xFF) as usize]);
+            dst[off + 16..off + 24].copy_from_slice(&BYTE_LUT[((word >> 16) & 0xFF) as usize]);
+            dst[off + 24..off + 32].copy_from_slice(&BYTE_LUT[((word >> 24) & 0xFF) as usize]);
+        }
+        if rem_bits > 0 {
+            let word = src[full_words];
+            let off = full_words * 32;
+            for b in 0..rem_bits {
+                dst[off + b] = ((word >> b) & 1) as u8;
             }
         }
     }
@@ -354,10 +435,19 @@ pub struct GpuMimoEngine {
     ldpc_fast640_pipeline: wgpu::ComputePipeline,
     ldpc_lds_pipeline: wgpu::ComputePipeline,
     ldpc_global_pipeline: wgpu::ComputePipeline,
+    ldpc_qc_z32_pipeline: wgpu::ComputePipeline,
+    ldpc_qc_z128_pipeline: wgpu::ComputePipeline,
+    ldpc_qc_z256_pipeline: wgpu::ComputePipeline,
+    ldpc_qc_pk2_z32_pipeline: Option<wgpu::ComputePipeline>,
+    ldpc_qc_pk2_z96_pipeline: Option<wgpu::ComputePipeline>,
+    ldpc_qc_pk2_z192_pipeline: Option<wgpu::ComputePipeline>,
+    ldpc_qc_pk2_z256_pipeline: Option<wgpu::ComputePipeline>,
+    ldpc_qc_f16_z384_pipeline: Option<wgpu::ComputePipeline>,
     chest_ls_pipeline: wgpu::ComputePipeline,
     chest_interp_pipeline: wgpu::ComputePipeline,
     deinterleave_pipeline: wgpu::ComputePipeline,
     ldpc_cache: Mutex<LdpcBufferCache>,
+    nr_qc_cache: Mutex<NrQcBufferCache>,
 }
 
 impl GpuMimoEngine {
@@ -397,10 +487,17 @@ impl GpuMimoEngine {
             ..Default::default()
         };
 
+        let has_shader_f16 = adapter.features().contains(wgpu::Features::SHADER_F16);
+        let required_features = if has_shader_f16 {
+            wgpu::Features::SHADER_F16
+        } else {
+            wgpu::Features::empty()
+        };
+
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("vamp-mimo-gpu-device"),
-                required_features: wgpu::Features::empty(),
+                required_features,
                 required_limits: limits.clone(),
                 memory_hints: wgpu::MemoryHints::Performance,
                 ..Default::default()
@@ -492,6 +589,74 @@ impl GpuMimoEngine {
             include_str!("../shaders/ldpc_bp_gpu.wgsl"),
         )
         .await?;
+        let ldpc_qc_src = include_str!("../shaders/ldpc_qc_layered.wgsl");
+        let ldpc_qc_z32_src = ldpc_qc_src
+            .replace("const WG_SIZE: u32 = 192u;", "const WG_SIZE: u32 = 32u;")
+            .replace(
+                "const POST_CAP: u32 = 6656u;",
+                "const POST_CAP: u32 = 832u;",
+            );
+        let ldpc_qc_z128_src = ldpc_qc_src
+            .replace("const WG_SIZE: u32 = 192u;", "const WG_SIZE: u32 = 128u;")
+            .replace(
+                "const POST_CAP: u32 = 6656u;",
+                "const POST_CAP: u32 = 3328u;",
+            );
+        let ldpc_qc_z32_shader =
+            compile_wgsl(&device, "ldpc_qc_layered_z32.wgsl", &ldpc_qc_z32_src).await?;
+        let ldpc_qc_z128_shader =
+            compile_wgsl(&device, "ldpc_qc_layered_z128.wgsl", &ldpc_qc_z128_src).await?;
+        let ldpc_qc_z256_shader =
+            compile_wgsl(&device, "ldpc_qc_layered_z256.wgsl", ldpc_qc_src).await?;
+        let (
+            ldpc_qc_pk2_z32_pipeline,
+            ldpc_qc_pk2_z96_pipeline,
+            ldpc_qc_pk2_z192_pipeline,
+            ldpc_qc_pk2_z256_pipeline,
+            ldpc_qc_f16_z384_pipeline,
+        ) = if has_shader_f16 {
+            let pk2_src = include_str!("../shaders/ldpc_qc_layered_pk2.wgsl");
+            let spec = |wg: u32, post: u32| -> String {
+                pk2_src
+                    .replace(
+                        "const WG_SIZE: u32 = 192u;",
+                        &format!("const WG_SIZE: u32 = {wg}u;"),
+                    )
+                    .replace(
+                        "const POST_CAP: u32 = 4992u;",
+                        &format!("const POST_CAP: u32 = {post}u;"),
+                    )
+            };
+            let s_z32 = compile_wgsl(&device, "ldpc_qc_pk2_z32.wgsl", &spec(32, 832)).await?;
+            let s_z96 = compile_wgsl(&device, "ldpc_qc_pk2_z96.wgsl", &spec(96, 2496)).await?;
+            let s_z192 = compile_wgsl(&device, "ldpc_qc_pk2_z192.wgsl", pk2_src).await?;
+            let s_z256 = compile_wgsl(&device, "ldpc_qc_pk2_z256.wgsl", &spec(192, 6656)).await?;
+            let s_z384 = compile_wgsl(
+                &device,
+                "ldpc_qc_f16_z384.wgsl",
+                include_str!("../shaders/ldpc_qc_layered_f16.wgsl"),
+            )
+            .await?;
+            let mk = |label: &str, m: &wgpu::ShaderModule, entry: &str| {
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(label),
+                    layout: None,
+                    module: m,
+                    entry_point: Some(entry),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    cache: None,
+                })
+            };
+            (
+                Some(mk("ldpc_qc_pk2_z32", &s_z32, "ldpc_qc_layered_pk2")),
+                Some(mk("ldpc_qc_pk2_z96", &s_z96, "ldpc_qc_layered_pk2")),
+                Some(mk("ldpc_qc_pk2_z192", &s_z192, "ldpc_qc_layered_pk2")),
+                Some(mk("ldpc_qc_pk2_z256", &s_z256, "ldpc_qc_layered_pk2")),
+                Some(mk("ldpc_qc_f16_z384", &s_z384, "ldpc_qc_layered_f16")),
+            )
+        } else {
+            (None, None, None, None, None)
+        };
         let chest_shader = compile_wgsl(
             &device,
             "ofdm_chest_gpu.wgsl",
@@ -554,6 +719,21 @@ impl GpuMimoEngine {
             mk_pipe("ldpc_bp_fast640", &ldpc_fast640_shader, "ldpc_bp_fast640");
         let ldpc_lds_pipeline = mk_pipe("ldpc_bp_lds", &ldpc_shader, "ldpc_bp_lds");
         let ldpc_global_pipeline = mk_pipe("ldpc_bp_global", &ldpc_shader, "ldpc_bp_global");
+        let ldpc_qc_z32_pipeline = mk_pipe(
+            "ldpc_qc_layered_z32",
+            &ldpc_qc_z32_shader,
+            "ldpc_qc_layered",
+        );
+        let ldpc_qc_z128_pipeline = mk_pipe(
+            "ldpc_qc_layered_z128",
+            &ldpc_qc_z128_shader,
+            "ldpc_qc_layered",
+        );
+        let ldpc_qc_z256_pipeline = mk_pipe(
+            "ldpc_qc_layered_z256",
+            &ldpc_qc_z256_shader,
+            "ldpc_qc_layered",
+        );
         let chest_ls_pipeline = mk_pipe("ofdm_chest_ls", &chest_shader, "ofdm_chest_ls");
         let chest_interp_pipeline =
             mk_pipe("ofdm_chest_interp", &chest_shader, "ofdm_chest_interp");
@@ -569,6 +749,7 @@ impl GpuMimoEngine {
             device_type: format!("{:?}", adapter_info.device_type),
             max_storage_binding_mb: limits.max_storage_buffer_binding_size / (1024 * 1024),
             max_workgroup_storage_kb: limits.max_compute_workgroup_storage_size / 1024,
+            has_shader_f16,
         };
 
         Ok(Self {
@@ -595,10 +776,19 @@ impl GpuMimoEngine {
             ldpc_fast640_pipeline,
             ldpc_lds_pipeline,
             ldpc_global_pipeline,
+            ldpc_qc_z32_pipeline,
+            ldpc_qc_z128_pipeline,
+            ldpc_qc_z256_pipeline,
+            ldpc_qc_pk2_z32_pipeline,
+            ldpc_qc_pk2_z96_pipeline,
+            ldpc_qc_pk2_z192_pipeline,
+            ldpc_qc_pk2_z256_pipeline,
+            ldpc_qc_f16_z384_pipeline,
             chest_ls_pipeline,
             chest_interp_pipeline,
             deinterleave_pipeline,
             ldpc_cache: Mutex::new(LdpcBufferCache::default()),
+            nr_qc_cache: Mutex::new(NrQcBufferCache::default()),
         })
     }
 
@@ -3290,6 +3480,478 @@ impl GpuMimoEngine {
         let c_data = c_slice
             .get_mapped_range()
             .context("Failed to map LDPC conv")?;
+        let converged: Vec<bool> = bytemuck::cast_slice::<u8, u32>(&c_data)
+            .iter()
+            .map(|&c| c != 0)
+            .collect();
+        drop(c_data);
+        conv_staging.unmap();
+
+        let map_elapsed = tr_map.elapsed();
+        let (final_compute, final_readback) = if warmup {
+            (compute_time, readback_time + map_elapsed)
+        } else {
+            (compute_time + map_elapsed, Duration::ZERO)
+        };
+
+        Ok(GpuLdpcOutput {
+            bits,
+            converged,
+            compute_time: final_compute,
+            readback_time: final_readback,
+        })
+    }
+
+    /// Native 3GPP TS 38.212 5G NR Layered Quasi-Cyclic LDPC decoder (BG1 & BG2, `f32` LLRs).
+    ///
+    /// Accepts compact rate-matched transmitted LLRs (`len == num_codewords * proto.n_tx`,
+    /// `log(P(b=1)/P(b=0))`) directly with ZERO host `2*Z` / zero-filler expansion and returns
+    /// unpacked decoded information bits (`len == num_codewords * proto.k`).
+    pub fn decode_nr_ldpc_f32(
+        &self,
+        proto: &NrQcProto,
+        tx_llrs: &[f32],
+        num_codewords: usize,
+        max_iters: u32,
+        norm_factor: f32,
+        warmup: bool,
+    ) -> Result<GpuLdpcOutput> {
+        ensure!(
+            tx_llrs.len() == num_codewords * proto.n_tx,
+            "Expected {} f32 LLRs, got {}",
+            num_codewords * proto.n_tx,
+            tx_llrs.len()
+        );
+        self.decode_nr_ldpc_raw(
+            proto,
+            bytemuck::cast_slice(tx_llrs),
+            0,
+            1.0,
+            num_codewords,
+            max_iters,
+            norm_factor,
+            warmup,
+        )
+    }
+
+    /// Native 3GPP TS 38.212 5G NR Layered Quasi-Cyclic LDPC decoder (BG1 & BG2, 8-bit `i8` LLRs).
+    ///
+    /// Accepts compact 8-bit quantized rate-matched LLRs (`llr_f32 = i8 * llr_scale`, 4x less
+    /// PCIe & VRAM bandwidth, matching srsRAN / AFF3CT fixed-point LLR convention) and returns
+    /// unpacked decoded information bits (`len == num_codewords * proto.k`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_nr_ldpc_i8(
+        &self,
+        proto: &NrQcProto,
+        tx_llrs_i8: &[i8],
+        llr_scale: f32,
+        num_codewords: usize,
+        max_iters: u32,
+        norm_factor: f32,
+        warmup: bool,
+    ) -> Result<GpuLdpcOutput> {
+        ensure!(
+            tx_llrs_i8.len() == num_codewords * proto.n_tx,
+            "Expected {} i8 LLRs, got {}",
+            num_codewords * proto.n_tx,
+            tx_llrs_i8.len()
+        );
+        self.decode_nr_ldpc_raw(
+            proto,
+            bytemuck::cast_slice(tx_llrs_i8),
+            1,
+            llr_scale,
+            num_codewords,
+            max_iters,
+            norm_factor,
+            warmup,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_nr_ldpc_raw(
+        &self,
+        proto: &NrQcProto,
+        raw_llr_bytes: &[u8],
+        input_mode: u32,
+        llr_scale: f32,
+        num_codewords: usize,
+        max_iters: u32,
+        norm_factor: f32,
+        warmup: bool,
+    ) -> Result<GpuLdpcOutput> {
+        ensure!(num_codewords > 0 && num_codewords <= 65_535);
+        let core_elems = proto.n_core * proto.z;
+        let c2v_u32_per_cw = (4 + proto.m_b_used) * proto.z;
+        let pipe_kind = if self.ldpc_qc_f16_z384_pipeline.is_some() {
+            if core_elems <= 832 && proto.z <= 32 {
+                NrQcPipeKind::Pk2Z32
+            } else if core_elems <= 2496 && proto.z <= 96 {
+                NrQcPipeKind::Pk2Z96
+            } else if core_elems <= 4992 {
+                NrQcPipeKind::Pk2Z192
+            } else if core_elems <= 6656 {
+                NrQcPipeKind::Pk2Z256
+            } else if core_elems <= 9984 {
+                NrQcPipeKind::F16Z384
+            } else {
+                anyhow::bail!("5G NR QC-LDPC config exceeds BG1 Z=384 limit");
+            }
+        } else if core_elems <= 832 && proto.z <= 32 {
+            NrQcPipeKind::Z32
+        } else if core_elems <= 3328 {
+            NrQcPipeKind::Z128
+        } else if core_elems <= 6656 {
+            NrQcPipeKind::Z256
+        } else {
+            anyhow::bail!(
+                "5G NR QC-LDPC config (n_core={}, z={}) requires SHADER_F16 on this GPU",
+                proto.n_core,
+                proto.z
+            );
+        };
+
+        let is_single_cw = matches!(pipe_kind, NrQcPipeKind::F16Z384);
+        let is_pk2 = matches!(
+            pipe_kind,
+            NrQcPipeKind::Pk2Z32
+                | NrQcPipeKind::Pk2Z96
+                | NrQcPipeKind::Pk2Z192
+                | NrQcPipeKind::Pk2Z256
+        );
+        let workgroups = if is_single_cw {
+            num_codewords as u32
+        } else {
+            num_codewords.div_ceil(2) as u32
+        };
+        let words_per_cw = proto.k.div_ceil(32);
+        let total_bit_words = num_codewords * words_per_cw;
+        let aligned_llr_bytes = raw_llr_bytes.len().div_ceil(4) * 4;
+        let c2v_bytes = if is_single_cw {
+            num_codewords * c2v_u32_per_cw * 4
+        } else if is_pk2 {
+            num_codewords.div_ceil(2) * c2v_u32_per_cw * 8
+        } else {
+            num_codewords.div_ceil(2) * proto.m_b_used * proto.z * 16
+        };
+        let p_key = proto.cache_key();
+
+        let mut cache = self
+            .nr_qc_cache
+            .lock()
+            .map_err(|_| anyhow::anyhow!("NR QC-LDPC buffer cache lock poisoned"))?;
+
+        if cache.proto_key != Some(p_key) {
+            cache.proto_buf = Some(self.device.create_buffer_init(
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("nr_qc_proto_cached"),
+                    contents: bytemuck::cast_slice(&proto.proto_u32),
+                    usage: wgpu::BufferUsages::STORAGE,
+                },
+            ));
+            cache.proto_key = Some(p_key);
+            cache.bg_key = None;
+        }
+        if cache.params_buf.is_none() {
+            cache.params_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nr_qc_params_cached"),
+                size: std::mem::size_of::<NrQcParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            cache.bg_key = None;
+        }
+        if cache.llr_byte_cap < aligned_llr_bytes {
+            cache.llr_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nr_qc_in_llrs_cached"),
+                size: aligned_llr_bytes as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            cache.llr_upload_staging = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nr_qc_in_llrs_upload_staging"),
+                size: aligned_llr_bytes as u64,
+                usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }));
+            cache.llr_byte_cap = aligned_llr_bytes;
+            cache.bg_key = None;
+        }
+        if cache.bits_cap < total_bit_words {
+            cache.out_bits_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nr_qc_out_bits_cached"),
+                size: (total_bit_words * 4) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }));
+            cache.bits_staging = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nr_qc_bits_staging_cached"),
+                size: (total_bit_words * 4) as u64,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            cache.bits_cap = total_bit_words;
+            cache.bg_key = None;
+        }
+        if cache.conv_cap < num_codewords {
+            cache.out_conv_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nr_qc_out_conv_cached"),
+                size: (num_codewords * 4) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }));
+            cache.conv_staging = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nr_qc_conv_staging_cached"),
+                size: (num_codewords * 4) as u64,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            cache.conv_cap = num_codewords;
+            cache.bg_key = None;
+        }
+        if cache.c2v_byte_cap < c2v_bytes {
+            cache.g_c2v_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nr_qc_g_c2v_cached"),
+                size: c2v_bytes as u64,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            }));
+            cache.c2v_byte_cap = c2v_bytes;
+            cache.bg_key = None;
+        }
+
+        let pipe = match pipe_kind {
+            NrQcPipeKind::Z32 => &self.ldpc_qc_z32_pipeline,
+            NrQcPipeKind::Z128 => &self.ldpc_qc_z128_pipeline,
+            NrQcPipeKind::Z256 => &self.ldpc_qc_z256_pipeline,
+            NrQcPipeKind::Pk2Z32 => self.ldpc_qc_pk2_z32_pipeline.as_ref().expect("f16"),
+            NrQcPipeKind::Pk2Z96 => self.ldpc_qc_pk2_z96_pipeline.as_ref().expect("f16"),
+            NrQcPipeKind::Pk2Z192 => self.ldpc_qc_pk2_z192_pipeline.as_ref().expect("f16"),
+            NrQcPipeKind::Pk2Z256 => self.ldpc_qc_pk2_z256_pipeline.as_ref().expect("f16"),
+            NrQcPipeKind::F16Z384 => self.ldpc_qc_f16_z384_pipeline.as_ref().expect("f16"),
+        };
+
+        let wanted_bg = (
+            pipe_kind,
+            p_key,
+            cache.llr_byte_cap,
+            cache.bits_cap,
+            cache.conv_cap,
+            cache.c2v_byte_cap,
+        );
+        if cache.bg_key != Some(wanted_bg) {
+            let params_buf = cache.params_buf.as_ref().expect("params");
+            let proto_buf = cache.proto_buf.as_ref().expect("proto");
+            let llr_buf = cache.llr_buf.as_ref().expect("llr");
+            let out_bits_buf = cache.out_bits_buf.as_ref().expect("bits");
+            let out_conv_buf = cache.out_conv_buf.as_ref().expect("conv");
+            let g_c2v_buf = cache.g_c2v_buf.as_ref().expect("c2v");
+            cache.bind_group = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("nr_qc_bg_cached"),
+                layout: &pipe.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: proto_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: llr_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: out_bits_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: out_conv_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: g_c2v_buf.as_entire_binding(),
+                    },
+                ],
+            }));
+            cache.bg_key = Some(wanted_bg);
+        }
+
+        let params_buf = cache.params_buf.as_ref().expect("params");
+        let llr_buf = cache.llr_buf.as_ref().expect("llr");
+        let llr_upload = cache.llr_upload_staging.as_ref().expect("llr_upload");
+        let out_bits_buf = cache.out_bits_buf.as_ref().expect("bits");
+        let out_conv_buf = cache.out_conv_buf.as_ref().expect("conv");
+        let bits_staging = cache.bits_staging.as_ref().expect("bits_staging");
+        let conv_staging = cache.conv_staging.as_ref().expect("conv_staging");
+        let bg = cache.bind_group.as_ref().expect("bind_group");
+
+        self.queue.write_buffer(
+            params_buf,
+            0,
+            bytemuck::bytes_of(&NrQcParams {
+                z: proto.z as u32,
+                k: proto.k as u32,
+                k_ldpc: proto.k_ldpc as u32,
+                n_tx: proto.n_tx as u32,
+                n_core: proto.n_core as u32,
+                m_b: proto.m_b_used as u32,
+                num_codewords: num_codewords as u32,
+                max_iters,
+                norm_factor,
+                llr_scale,
+                input_mode,
+                words_per_cw: words_per_cw as u32,
+                off_col_ptr: proto.off_col_ptr,
+                off_col_edges: proto.off_col_edges,
+                _pad0: 0,
+                _pad1: 0,
+            }),
+        );
+        // Upload LLRs: for large payloads (> 8 MB), use persistent MAP_WRITE staging to avoid
+        // wgpu's StagingBelt allocating/freeing huge temporary Vulkan buffers on every call.
+        let use_persistent_upload = aligned_llr_bytes > 8 * 1024 * 1024;
+        if use_persistent_upload {
+            let up_slice = llr_upload.slice(..aligned_llr_bytes as u64);
+            let (tx_u, rx_u) = std::sync::mpsc::channel();
+            up_slice.map_async(wgpu::MapMode::Write, move |res| {
+                let _ = tx_u.send(res);
+            });
+            self.sync()?;
+            rx_u.recv()
+                .context("NR QC-LDPC upload map channel closed")?
+                .context("NR QC-LDPC upload map_async failed")?;
+            {
+                let mut view = up_slice
+                    .get_mapped_range_mut()
+                    .context("Failed to map NR QC-LDPC upload buffer")?;
+                view.slice(..raw_llr_bytes.len())
+                    .copy_from_slice(raw_llr_bytes);
+                if aligned_llr_bytes > raw_llr_bytes.len() {
+                    view.slice(raw_llr_bytes.len()..aligned_llr_bytes).fill(0);
+                }
+            }
+            llr_upload.unmap();
+        } else {
+            let main_len = (raw_llr_bytes.len() / 4) * 4;
+            if main_len > 0 {
+                self.queue
+                    .write_buffer(llr_buf, 0, &raw_llr_bytes[..main_len]);
+            }
+            if main_len < raw_llr_bytes.len() {
+                let mut tail = [0u8; 4];
+                let rem = raw_llr_bytes.len() - main_len;
+                tail[..rem].copy_from_slice(&raw_llr_bytes[main_len..]);
+                self.queue.write_buffer(llr_buf, main_len as u64, &tail);
+            }
+        }
+
+        let bits_bytes = (total_bit_words * 4) as u64;
+        let conv_bytes = (num_codewords * 4) as u64;
+
+        let (compute_time, readback_time) = if warmup {
+            if use_persistent_upload {
+                let mut enc = self
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("nr-qc-upload"),
+                    });
+                enc.copy_buffer_to_buffer(llr_upload, 0, llr_buf, 0, aligned_llr_bytes as u64);
+                self.queue.submit(Some(enc.finish()));
+            }
+            self.sync()?;
+            let dispatch = || -> Result<Duration> {
+                let t0 = Instant::now();
+                let mut enc = self
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("nr-qc-ldpc"),
+                    });
+                {
+                    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                    pass.set_pipeline(pipe);
+                    pass.set_bind_group(0, bg, &[]);
+                    pass.dispatch_workgroups(workgroups, 1, 1);
+                }
+                self.queue.submit(Some(enc.finish()));
+                self.sync()?;
+                Ok(t0.elapsed())
+            };
+            for _ in 0..3 {
+                let _ = dispatch()?;
+            }
+            let mut s = [Duration::ZERO; 5];
+            for slot in &mut s {
+                *slot = dispatch()?;
+            }
+            s.sort_unstable();
+            let tr = Instant::now();
+            let mut enc = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("nr-qc-copy"),
+                });
+            enc.copy_buffer_to_buffer(out_bits_buf, 0, bits_staging, 0, bits_bytes);
+            enc.copy_buffer_to_buffer(out_conv_buf, 0, conv_staging, 0, conv_bytes);
+            self.queue.submit(Some(enc.finish()));
+            (s[2], tr.elapsed())
+        } else {
+            let t0 = Instant::now();
+            let mut enc = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("nr-qc-ldpc-fused"),
+                });
+            if use_persistent_upload {
+                enc.copy_buffer_to_buffer(llr_upload, 0, llr_buf, 0, aligned_llr_bytes as u64);
+            }
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(0, bg, &[]);
+                pass.dispatch_workgroups(workgroups, 1, 1);
+            }
+            enc.copy_buffer_to_buffer(out_bits_buf, 0, bits_staging, 0, bits_bytes);
+            enc.copy_buffer_to_buffer(out_conv_buf, 0, conv_staging, 0, conv_bytes);
+            self.queue.submit(Some(enc.finish()));
+            (t0.elapsed(), Duration::ZERO)
+        };
+
+        let tr_map = Instant::now();
+        let b_slice = bits_staging.slice(..bits_bytes);
+        let c_slice = conv_staging.slice(..conv_bytes);
+        let (tx_b, rx_b) = std::sync::mpsc::channel();
+        let (tx_c, rx_c) = std::sync::mpsc::channel();
+        b_slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx_b.send(res);
+        });
+        c_slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx_c.send(res);
+        });
+        self.sync()?;
+        rx_b.recv()
+            .context("NR QC-LDPC bits readback channel closed")?
+            .context("NR QC-LDPC bits map_async failed")?;
+        rx_c.recv()
+            .context("NR QC-LDPC conv readback channel closed")?
+            .context("NR QC-LDPC conv map_async failed")?;
+
+        let b_data = b_slice
+            .get_mapped_range()
+            .context("Failed to map NR QC-LDPC bits")?;
+        let bits = unpack_ldpc_bits(
+            bytemuck::cast_slice::<u8, u32>(&b_data),
+            num_codewords,
+            proto.k,
+        );
+        drop(b_data);
+        bits_staging.unmap();
+
+        let c_data = c_slice
+            .get_mapped_range()
+            .context("Failed to map NR QC-LDPC conv")?;
         let converged: Vec<bool> = bytemuck::cast_slice::<u8, u32>(&c_data)
             .iter()
             .map(|&c| c != 0)

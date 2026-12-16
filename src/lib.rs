@@ -152,6 +152,18 @@ pub enum Commands {
         #[arg(long, default_value_t = 2.0)]
         snr_step: f64,
     },
+    /// Benchmark native 3GPP TS 38.212 5G NR Layered Quasi-Cyclic LDPC (BG1 & BG2, f32 & i8).
+    Ldpc {
+        /// Batch size multiplier for high-occupancy throughput sweep (default 1 = 1024..8192 pkts).
+        #[arg(long, default_value_t = 1)]
+        scale: usize,
+        /// Max layered BP iterations (default 12; layered converges ~2x faster than flooded BP).
+        #[arg(long, default_value_t = 12)]
+        iters: u32,
+        /// Normalized Min-Sum alpha scaling factor.
+        #[arg(long, default_value_t = 0.75)]
+        norm: f32,
+    },
 }
 
 pub fn run(cli: Cli) -> Result<()> {
@@ -162,8 +174,10 @@ pub fn run(cli: Cli) -> Result<()> {
             println!("Backend     : {}", engine.info.backend);
             println!("Device Type : {}", engine.info.device_type);
             println!(
-                "Limits      : max_storage={} MB, max_workgroup_shared={} KB",
-                engine.info.max_storage_binding_mb, engine.info.max_workgroup_storage_kb
+                "Limits      : max_storage={} MB, max_workgroup_shared={} KB, shader_f16={}",
+                engine.info.max_storage_binding_mb,
+                engine.info.max_workgroup_storage_kb,
+                engine.info.has_shader_f16
             );
             Ok(())
         }
@@ -230,6 +244,7 @@ pub fn run(cli: Cli) -> Result<()> {
             snr_max,
             snr_step,
         ),
+        Commands::Ldpc { scale, iters, norm } => run_nr_ldpc_bench(scale, iters, norm),
     }
 }
 
@@ -1906,4 +1921,167 @@ pub fn bit_error_rate(truth: &[u8], est: &[u8]) -> f64 {
         .filter(|&(a, b)| a != b)
         .count();
     errs as f64 / truth.len() as f64
+}
+
+fn run_nr_ldpc_bench(scale: usize, max_iters: u32, norm_factor: f32) -> Result<()> {
+    use crate::nr_ldpc::{NrBaseGraph, NrLdpcCode};
+
+    let engine = GpuMimoEngine::new()?;
+    let scale = scale.max(1);
+    println!(
+        "===================================================================================================================="
+    );
+    println!(
+        "NATIVE 3GPP TS 38.212 5G NR LAYERED QC-LDPC BENCHMARK | {} ({}, shader_f16={})",
+        engine.info.name, engine.info.backend, engine.info.has_shader_f16
+    );
+    println!(
+        "Layered Normalized Min-Sum: max_iters={max_iters}, alpha={norm_factor:.2}, scale={scale}x"
+    );
+    println!(
+        "===================================================================================================================="
+    );
+    println!(
+        "{:<28} {:>4} {:>6} {:>6} | {:>10} {:>9} {:>6} | {:>10} {:>9} {:>6} | {:>11}",
+        "5G NR Code (TS 38.212)",
+        "Z",
+        "Pkts",
+        "Eb/N0",
+        "f32 GPU",
+        "f32 Info",
+        "BLER",
+        "i8 GPU",
+        "i8 Info",
+        "BLER",
+        "i8 Wall"
+    );
+    println!(
+        "{:-<28}-{:->4}-{:->6}-{:->6}-+-{:-<10}-{:->9}-{:->6}-+-{:-<10}-{:->9}-{:->6}-+-{:->11}",
+        "", "", "", "", "", "", "", "", "", "", ""
+    );
+
+    let cases = [
+        (
+            "BG2 K=240,  N=480,  R=1/2",
+            240usize,
+            480usize,
+            8192usize,
+            3.0f64,
+        ),
+        ("BG2 K=640,  N=1280, R=1/2", 640, 1280, 4096, 2.5),
+        ("BG1 K=1920, N=2560, R=3/4", 1920, 2560, 4096, 3.8),
+        ("BG1 K=4096, N=8192, R=1/2", 4096, 8192, 2048, 2.0),
+        ("BG1 K=8448, N=16896,R=1/2", 8448, 16896, 1024, 2.0),
+        ("BG1 K=8448, N=9504, R=8/9", 8448, 9504, 2048, 5.2),
+    ];
+
+    let mut rng = Rng::new(0x5A10_9070_CAFE_2026);
+    for (label, k, n_tx, base_cw, ebno_db) in cases {
+        let num_cw = (base_cw * scale).min(65_534);
+        let code = NrLdpcCode::new(k, n_tx, NrBaseGraph::Auto);
+        let proto = code.qc_proto();
+
+        let n_unique = 32usize.min(num_cw);
+        let mut uniq_info = Vec::with_capacity(n_unique);
+        let mut uniq_tx = Vec::with_capacity(n_unique);
+        for _ in 0..n_unique {
+            let info: Vec<u8> = (0..k).map(|_| (rng.next_u64() & 1) as u8).collect();
+            let tx = code.encode_tx(&info);
+            uniq_info.push(info);
+            uniq_tx.push(tx);
+        }
+
+        let rate = k as f64 / n_tx as f64;
+        let sigma2 = 1.0 / (2.0 * rate * 10.0_f64.powf(ebno_db / 10.0));
+        let sigma = sigma2.sqrt();
+        let inv_llr_scale = 4.0_f32;
+        let llr_scale = 1.0 / inv_llr_scale;
+
+        let mut llrs_f32 = vec![0.0_f32; num_cw * n_tx];
+        let mut llrs_i8 = vec![0_i8; num_cw * n_tx];
+        for cw in 0..num_cw {
+            let tx = &uniq_tx[cw % n_unique];
+            let base = cw * n_tx;
+            for i in 0..n_tx {
+                let x = if tx[i] != 0 { 1.0 } else { -1.0 };
+                let y = x + sigma * rng.normal();
+                let l = (2.0 * y / sigma2) as f32;
+                llrs_f32[base + i] = l;
+                llrs_i8[base + i] = (l * inv_llr_scale).round().clamp(-127.0, 127.0) as i8;
+            }
+        }
+
+        let res_f32 =
+            engine.decode_nr_ldpc_f32(&proto, &llrs_f32, num_cw, max_iters, norm_factor, true)?;
+        let res_i8 = engine.decode_nr_ldpc_i8(
+            &proto,
+            &llrs_i8,
+            llr_scale,
+            num_cw,
+            max_iters,
+            norm_factor,
+            true,
+        )?;
+
+        let eval_bler = |bits: &[u8]| -> f64 {
+            let mut errs = 0usize;
+            for cw in 0..num_cw {
+                if &bits[cw * k..(cw + 1) * k] != uniq_info[cw % n_unique].as_slice() {
+                    errs += 1;
+                }
+            }
+            (errs as f64 / num_cw as f64) * 100.0
+        };
+
+        let bler_f32 = eval_bler(&res_f32.bits);
+        let bler_i8 = eval_bler(&res_i8.bits);
+        let f32_ms = res_f32.compute_time.as_secs_f64() * 1e3;
+        let i8_ms = res_i8.compute_time.as_secs_f64() * 1e3;
+        let info_gbits = (num_cw * k) as f64 / 1e9;
+        let f32_gbps = info_gbits / res_f32.compute_time.as_secs_f64();
+        let i8_gbps = info_gbits / res_i8.compute_time.as_secs_f64();
+
+        // Single-call end-to-end wall time (PCIe H2D + GPU + D2H + bit unpack)
+        let _ = engine.decode_nr_ldpc_i8(
+            &proto,
+            &llrs_i8,
+            llr_scale,
+            num_cw,
+            max_iters,
+            norm_factor,
+            false,
+        )?;
+        let mut wall_s = [0.0f64; 5];
+        for slot in &mut wall_s {
+            let t0 = std::time::Instant::now();
+            let _ = engine.decode_nr_ldpc_i8(
+                &proto,
+                &llrs_i8,
+                llr_scale,
+                num_cw,
+                max_iters,
+                norm_factor,
+                false,
+            )?;
+            *slot = t0.elapsed().as_secs_f64();
+        }
+        wall_s.sort_by(|a, b| a.total_cmp(b));
+        let i8_wall_gbps = info_gbits / wall_s[2];
+
+        println!(
+            "{:<28} {:>4} {:>6} {:>5.1}d | {:>7.2} ms {:>6.2} Gb {:>5.2}% | {:>7.2} ms {:>6.2} Gb {:>5.2}% | {:>6.2} Gbps",
+            label,
+            code.z,
+            num_cw,
+            ebno_db,
+            f32_ms,
+            f32_gbps,
+            bler_f32,
+            i8_ms,
+            i8_gbps,
+            bler_i8,
+            i8_wall_gbps,
+        );
+    }
+    Ok(())
 }

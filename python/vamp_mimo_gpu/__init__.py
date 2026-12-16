@@ -270,6 +270,7 @@ class GpuPhyEngine:
         c_f32_p = ctypes.POINTER(ctypes.c_float)
         c_u32_p = ctypes.POINTER(ctypes.c_uint32)
         c_u8_p = ctypes.POINTER(ctypes.c_uint8)
+        c_i8_p = ctypes.POINTER(ctypes.c_int8)
         c_f64_p = ctypes.POINTER(ctypes.c_double)
 
         self._lib.vamp_mimo_create.argtypes = []
@@ -321,6 +322,37 @@ class GpuPhyEngine:
             c_f64_p,
         ]
         self._lib.vamp_mimo_decode_ldpc_batch.restype = ctypes.c_int32
+
+        self._lib.vamp_mimo_decode_nr_ldpc_f32.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            c_f32_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_float,
+            c_u8_p,
+            c_u8_p,
+            c_f64_p,
+        ]
+        self._lib.vamp_mimo_decode_nr_ldpc_f32.restype = ctypes.c_int32
+
+        self._lib.vamp_mimo_decode_nr_ldpc_i8.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            c_i8_p,
+            ctypes.c_float,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_float,
+            c_u8_p,
+            c_u8_p,
+            c_f64_p,
+        ]
+        self._lib.vamp_mimo_decode_nr_ldpc_i8.restype = ctypes.c_int32
 
         self._lib.vamp_mimo_estimate_channel_ofdm.argtypes = [
             ctypes.c_void_p,
@@ -525,6 +557,98 @@ class GpuPhyEngine:
             raise RuntimeError(f"vamp_mimo_decode_ldpc_batch failed with code {rc}")
 
         bits_shaped = out_bits.reshape(orig_shape)
+        conv_shaped = out_conv.astype(bool).reshape(orig_shape[:-1])
+        return bits_shaped, conv_shaped, float(compute_ms.value)
+
+    def decode_nr_ldpc(
+        self,
+        k: int,
+        n_tx: int,
+        llrs: np.ndarray,
+        bg: str | int = "auto",
+        max_iters: int = 12,
+        norm_factor: float = 0.75,
+    ) -> Tuple[np.ndarray, np.ndarray, float]:
+        """Run native 3GPP TS 38.212 5G NR Layered Quasi-Cyclic LDPC decoding (`f32` LLRs).
+
+        Accepts compact rate-matched transmitted LLRs `(..., n_tx)` (`log(P(b=1)/P(b=0))`)
+        directly on GPU with zero host `2*Z` / filler expansion and returns `(info_bits, converged, ms)`.
+        """
+        bg_map = {"auto": 0, "bg1": 1, "bg2": 2}
+        bg_id = bg_map[bg.lower()] if isinstance(bg, str) else int(bg)
+        llr_arr = np.ascontiguousarray(llrs, dtype=np.float32)
+        orig_shape = llr_arr.shape
+        if orig_shape[-1] != int(n_tx):
+            raise ValueError(f"LLR last dim {orig_shape[-1]} != n_tx={n_tx}")
+        flat = llr_arr.reshape(-1, int(n_tx))
+        num_cw = int(flat.shape[0])
+
+        out_bits = np.empty(num_cw * int(k), dtype=np.uint8)
+        out_conv = np.empty(num_cw, dtype=np.uint8)
+        compute_ms = ctypes.c_double(0.0)
+
+        rc = self._lib.vamp_mimo_decode_nr_ldpc_f32(
+            self._handle,
+            bg_id,
+            int(k),
+            int(n_tx),
+            flat.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            num_cw,
+            int(max_iters),
+            ctypes.c_float(float(norm_factor)),
+            out_bits.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            out_conv.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            ctypes.byref(compute_ms),
+        )
+        if rc != 0:
+            raise RuntimeError(f"vamp_mimo_decode_nr_ldpc_f32 failed with code {rc}")
+
+        bits_shaped = out_bits.reshape(*orig_shape[:-1], int(k))
+        conv_shaped = out_conv.astype(bool).reshape(orig_shape[:-1])
+        return bits_shaped, conv_shaped, float(compute_ms.value)
+
+    def decode_nr_ldpc_i8(
+        self,
+        k: int,
+        n_tx: int,
+        llrs_i8: np.ndarray,
+        llr_scale: float = 0.25,
+        bg: str | int = "auto",
+        max_iters: int = 12,
+        norm_factor: float = 0.75,
+    ) -> Tuple[np.ndarray, np.ndarray, float]:
+        """Run native 3GPP TS 38.212 5G NR Layered QC-LDPC decoding on 8-bit `int8` LLRs."""
+        bg_map = {"auto": 0, "bg1": 1, "bg2": 2}
+        bg_id = bg_map[bg.lower()] if isinstance(bg, str) else int(bg)
+        llr_arr = np.ascontiguousarray(llrs_i8, dtype=np.int8)
+        orig_shape = llr_arr.shape
+        if orig_shape[-1] != int(n_tx):
+            raise ValueError(f"LLR last dim {orig_shape[-1]} != n_tx={n_tx}")
+        flat = llr_arr.reshape(-1, int(n_tx))
+        num_cw = int(flat.shape[0])
+
+        out_bits = np.empty(num_cw * int(k), dtype=np.uint8)
+        out_conv = np.empty(num_cw, dtype=np.uint8)
+        compute_ms = ctypes.c_double(0.0)
+
+        rc = self._lib.vamp_mimo_decode_nr_ldpc_i8(
+            self._handle,
+            bg_id,
+            int(k),
+            int(n_tx),
+            flat.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+            ctypes.c_float(float(llr_scale)),
+            num_cw,
+            int(max_iters),
+            ctypes.c_float(float(norm_factor)),
+            out_bits.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            out_conv.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            ctypes.byref(compute_ms),
+        )
+        if rc != 0:
+            raise RuntimeError(f"vamp_mimo_decode_nr_ldpc_i8 failed with code {rc}")
+
+        bits_shaped = out_bits.reshape(*orig_shape[:-1], int(k))
         conv_shaped = out_conv.astype(bool).reshape(orig_shape[:-1])
         return bits_shaped, conv_shaped, float(compute_ms.value)
 
