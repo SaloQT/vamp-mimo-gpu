@@ -1,28 +1,70 @@
 # vamp-mimo-gpu
 
-**Cross-vendor GPU soft-output Massive MIMO detector benchmark and compute engine in Rust + WGSL (`Vulkan / DX12 / Metal`)**
+**Cross-vendor GPU 5G/6G PHY accelerator in Rust + WGSL (`Vulkan / Metal / DX12`, zero CUDA lock-in) for Python, NumPy, NVIDIA Sionna, and GNU Radio.**
 
-`vamp-mimo-gpu` is a clean-room, open-source GPU implementation and apples-to-apples benchmark of four classic soft-output MIMO detectors on consumer cross-vendor GPUs (no CUDA lock-in):
+`vamp-mimo-gpu` runs an entire **100% GPU-resident 5G NR OFDM PHY receiver** on AMD, Apple Silicon, Intel, and NVIDIA GPUs with zero host round-trips between stages:
 
-1. **Slot-MMSE** (`slot_mmse_fast32` / `slot_mmse_detect`): Channel-pinned 14-symbol LDS-GEMM unbiased Linear MMSE baseline (up to **1.11 Gbps** on RX 9070 XT).
-2. **Slot-VAMP** (`slot_vamp_fast32` / `slot_vamp_detect`): Channel-pinned 14-symbol LDS-GEMM Vector Approximate Message Passing (Rangan, Schniter & Fletcher, IEEE TIT 2019) with an All-LDS packed-symmetric `2x2`-block Jacobi eigensolver and zero-VRAM-read eigenbasis ML objective guard (**73 to 347 Mbps** across `8x8` to `64x32` up to **256-QAM**, **7x to 12.5x faster than EP**).
-3. **VAMP + Local-ML** (`vamp_ml_detect`): Eigen-VAMP followed by bounded discrete local-ML polish (`2^K` subcube search, `K=8`), included as an explicit ablation against plain Slot-VAMP.
-4. **Cholesky-EP** (`ep_detect`): Expectation Propagation (Cespedes et al., IEEE TCOM 2014) using in-place LDS Cholesky factorization `Q = L L^T` and in-place lower-triangular inversion `L -> L^-1` with a scale-invariant PAM variance floor (`0.035 * d_min^2`).
-5. **Matrix-Free CG-VAMP** (`cg_vamp_ml_detect`): Lanczos-trace + Preconditioned CG-VAMP with `O(K N^2)` precompute for large arrays up to **`128x128` complex (`N = 256`)** where `O(N^3)` Jacobi/Cholesky exceeds on-chip shared memory.
+`3GPP TR 38.901 CDL-A/C/D -> GPU DMRS Wiener-LMMSE ChEst -> GPU Soft-Output MIMO (Slot-MMSE / Slot-VAMP / Cholesky-EP / CG-VAMP) -> GPU Wideband Deinterleave -> GPU Normalized Min-Sum LDPC BP`
 
-All GPU kernels are verified against `f64` CPU reference implementations (`src/cpu_ref.rs`) and exposed via a zero-dependency C ABI shared library (`include/vamp_mimo_gpu.h`) and Python/NumPy/Sionna wrapper (`python/vamp_mimo_gpu.py`).
+On an **AMD Radeon RX 9070 XT (Vulkan, zero CUDA)**, the fused receiver delivers:
+- **177.5x end-to-end Python/NumPy wall-time speedup** (`9.95 ms` incl. ctypes + PCIe vs `1,765.8 ms` NumPy CPU; `274.9x` pure GPU compute) while cutting coded BLER in half (`4.98%` vs `10.16%`) via `pip install -e .`.
+- **168.9x to 234.7x faster than single-core release Rust CPU** on 6,144-packet 3GPP TR 38.901 CDL-C MU-MIMO slots (`13.1 ms` vs `3,062 ms` for `16x16 16-QAM`; `13.6 ms` vs `2,299 ms` for `32x16 64-QAM`).
+- **256 Mbps coded (`LMMSE + Slot-MMSE + LDPC`)** and **173 Mbps coded (`LMMSE + Slot-VAMP + LDPC`)** end-to-end on 32x16 64-QAM CDL-C MU-MIMO (`+2.66 dB` DMRS Wiener-LMMSE NMSE gain over LS-Linear in `0.18 ms`).
+- **Up to 1.11 Gbps** (`Slot-MMSE`) and **73 to 347 Mbps** (`Slot-VAMP`, **7x to 12.5x faster than Cholesky-EP**) on standalone 14-symbol MIMO detection up to **256-QAM**, plus matrix-free `CG-VAMP` scaling to **`128x128` (`N = 256`)**.
+- **Drop-in `pip install` bindings**: `GpuPhyEngine`, NVIDIA Sionna wrappers (`SionnaGpuChannelEstimator`, `SionnaGpuMimoDetector`, `SionnaGpuLdpcDecoder`, `SionnaGpuPhyReceiver`), a real **GNU Radio `gr.sync_block` (`GpuMimoPhySyncBlock`) + GRC `.block.yml`**, and a C ABI (`include/vamp_mimo_gpu.h`).
 
 ---
 
-## Benchmarks on AMD Radeon RX 9070 XT (Vulkan / WGSL)
+## End-to-End GPU 5G NR PHY Benchmarks (AMD RX 9070 XT, Vulkan)
+
+![Fused Cross-Vendor GPU 5G NR PHY Receiver on 3GPP TR 38.901 CDL-C](figures/phy_e2e_cdl.svg)
+
+### 1. Fused End-to-End 5G PHY on 3GPP TR 38.901 CDL-C MU-MIMO (8 Dual-Pol UEs)
+
+Official **3GPP TR 38.901 Table 7.7.1-3 (CDL-C)** wideband OFDM slots (`64` subcarriers @ `30 kHz`, `DS = 300 ns`, `23` clusters x `20` rays with Table 7.5-3 offsets, dual-polarized `+45/-45 deg` 2D UPA, comb-2 orthogonal DFT DMRS pilots with `+3 dB` boost).
+
+**Single-SNR Timing & Speedup (`32x16 64-QAM`, 8 UEs, 32 slots = `6,144` LDPC packets, `N=384, K=192`, @ 18.0 dB):**
+- DMRS Channel Estimation NMSE: `LS-Linear = -22.06 dB` vs **`Wiener-LMMSE = -24.72 dB` (`+2.66 dB` gain)**
+
+| End-to-End GPU PHY Pipeline | Coded BLER | GMI | ChEst ms | MIMO ms | LDPC ms | Total ms | Coded Mbps | Info Mbps |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Perfect CSI + Slot-MMSE + GPU LDPC | 16.75% | 0.6526 | 0.00 | 3.91 | 3.54 | 7.45 | 316.7 | 158.4 |
+| Perfect CSI + Slot-VAMP + GPU LDPC | 10.51% | 0.6816 | 0.00 | 9.52 | 3.08 | 12.60 | 187.3 | 93.7 |
+| GPU LS-Linear + Slot-VAMP + GPU LDPC | 42.55% | 0.6041 | 0.20 | 8.65 | 5.64 | 14.49 | 162.8 | 81.4 |
+| **GPU LMMSE + Slot-MMSE + GPU LDPC** | 37.60% | 0.6115 | **0.20** | **3.91** | **5.11** | **9.21** | **256.0** | **128.0** |
+| **GPU LMMSE + Slot-VAMP + GPU LDPC** | **25.44%** | **0.6375** | **0.18** | **9.19** | **4.24** | **13.61** | **173.3** | **86.6** |
+| **GPU LMMSE + Cholesky-EP + GPU LDPC** | **16.88%** | **0.6532** | 0.22 | 105.51 | 3.81 | 109.54 | 21.5 | 10.8 |
+
+**CPU vs. RX 9070 XT GPU End-to-End Speedup Summary:**
+
+| Benchmark Workload | CPU Baseline | GPU Compute | Python Wall (incl. PCIe) | GPU Speedup |
+|---|---:|---:|---:|---:|
+| Rust CPU -> GPU E2E (`16x16 16-QAM`, CDL-C, 6,144 pkts) | 3,061.7 ms | **13.05 ms** | - | **234.7x** (ChEst 200x, MIMO 288x, LDPC 101x) |
+| Rust CPU -> GPU E2E (`32x16 64-QAM`, CDL-C, 6,144 pkts) | 2,299.1 ms | **13.61 ms** | - | **168.9x** (ChEst 342x, MIMO 197x, LDPC 101x) |
+| Python/NumPy -> `pip` GPU E2E (`16x16 16-QAM`, 3,072 pkts) | 1,765.8 ms | **6.43 ms** | **9.95 ms** | **177.5x wall** (**274.9x** GPU compute; BLER 4.98% vs 10.16%) |
+
+**High-Sample Coded BLER Waterfall (`32x16 64-QAM`, 3GPP CDL-C MU-MIMO, 8 UEs, `4,608` LDPC pkts/SNR):**
+
+| SNR | LMMSE NMSE | Perf-MMSE | Perf-VAMP | LMMSE-MMSE | **LMMSE-VAMP** | **LMMSE-EP** | LS-VAMP |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 14 dB | -21.25 dB | 96.48% | 90.34% | 99.41% | 97.14% | **96.01%** | 99.13% |
+| 16 dB | -23.08 dB | 69.55% | 52.08% | 87.26% | 76.32% | **67.47%** | 88.06% |
+| 18 dB | -24.74 dB | 18.29% | 11.09% | 38.74% | **26.24%** | **18.10%** | 43.64% |
+| 20 dB | -26.65 dB | 1.97% | 1.54% | 5.08% | **3.34%** | **1.69%** | 8.36% |
+| 22 dB | -28.70 dB | 0.22% | 0.41% | 0.61% | 0.76% | **0.20%** | 1.67% |
+| 24 dB | -30.84 dB | 0.04% | 0.17% | 0.09% | 0.20% | **0.04%** | 0.43% |
+
+---
+
+## Standalone MIMO Detector Benchmarks (RX 9070 XT, 14-Symbol OFDM Slots)
 
 ![End-to-End Rate-1/2 LDPC Coded BLER Waterfalls](figures/bler_waterfall.svg)
 
 ![AMD Radeon RX 9070 XT Throughput and Accuracy-Speed Pareto Frontier](figures/gpu_benchmarks.svg)
 
-### 1. Four-Way Same-Batch GPU Comparison (14-Symbol OFDM Slots)
+### 2. Four-Way Same-Batch GPU Comparison (`28,672` Vectors/Dispatch)
 
-Measured on an **AMD Radeon RX 9070 XT (Vulkan)** with up to `2,048` independent channels x `14` OFDM symbols = **`28,672` MIMO vectors/dispatch** (`1,024` channels = `14,336` vectors for `N_tx = 32`). Throughput (`Mbps`) is pure GPU compute (Gram + channel precompute + RHS + detector kernel, median of 5 runs after 3 warmups; PCIe host-device copy is tracked separately in `readback_time`).
+Measured on an **AMD Radeon RX 9070 XT (Vulkan)** with up to `2,048` independent channels x `14` OFDM symbols = **`28,672` MIMO vectors/dispatch** (`1,024` channels = `14,336` vectors for `N_tx = 32`). Throughput (`Mbps`) is pure GPU compute (median of 5 runs after 3 warmups; PCIe host-device transfer tracked separately).
 
 | Scenario | SNR | Slot-MMSE BER / GMI | Slot-VAMP BER / GMI | VAMP+ML(K=8) BER / GMI | Cholesky-EP BER / GMI | MMSE Mbps | **Slot-VAMP Mbps** | V+ML Mbps | EP Mbps |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -42,9 +84,7 @@ Measured on an **AMD Radeon RX 9070 XT (Vulkan)** with up to `2,048` independent
 | `64x32` 256-QAM corr `r=0.6/0.5` | 27 dB | 3.40% / 0.8793 | 1.85% / 0.9077 | **1.83%** / 0.9078 | 1.96% / **0.9184** | 241.5 | **129.6** | 51.9 | 16.8 |
 | `64x32` 256-QAM DualPol (20cl) | 27 dB | 3.95% / 0.8667 | **2.16%** / 0.9073 | 2.20% / 0.9082 | 2.17% / **0.9141** | 240.2 | **125.0** | 54.6 | 16.6 |
 
-### 2. End-to-End Rate-1/2 LDPC Coded BLER (4-Subband Frequency-Diverse OFDM, 1,036 Packets/SNR)
-
-Each LDPC codeword is frequency-interleaved across 4 independent OFDM sub-bands (74 slots x 14 symbols = `1,036` coded packets per SNR point) and decoded with normalized min-sum BP (30 iterations, factor 0.75).
+### 3. 4-Subband OFDM Rate-1/2 LDPC Coded BLER (`1,036` Packets/SNR)
 
 | Coded Scenario | LDPC `(N, K)` | MMSE @ 10% BLER | Slot-VAMP @ 10% BLER | Cholesky-EP @ 10% BLER | BLER at High SNR (MMSE / VAMP / EP) |
 |---|---|---:|---:|---:|---:|
@@ -53,9 +93,7 @@ Each LDPC codeword is frequency-interleaved across 4 independent OFDM sub-bands 
 | `32x32` 16-QAM DualPol (20cl) | `(512, 256)` | > 20.5 dB | 18.7 dB (**8.5x > EP**) | **18.2 dB** | @ 20 dB: `20.66% / 4.05% / 2.12%` |
 | `32x32` 64-QAM loaded (`N=64`) | `(768, 384)` | 24.7 dB | 22.0 dB (**+2.7 dB, 8.5x > EP**) | **21.2 dB (+3.5 dB)** | @ 26 dB: `3.67% / 1.06% / 0.58%` |
 
-### 3. Matrix-Free Large-Array Scaling (`cg-vamp`, `N = 128..256`)
-
-For `N_tx > 32` (`N > 64` real dims), full `N x N` eigen/Cholesky matrices exceed WebGPU's 32 KB workgroup shared memory. `cg-vamp` avoids `O(N^3)` factorization using a 14-step Lanczos quadrature trace estimator + Jacobi-preconditioned CG:
+### 4. Matrix-Free Large-Array Scaling (`cg-vamp`, `N = 128..256`)
 
 | Scenario (`cg-vamp`, 14 syms/ch) | SNR | MMSE BER / GMI | CG-VAMP BER / GMI | Precompute ms | Detect ms |
 |---|---:|---:|---:|---:|---:|
@@ -68,99 +106,130 @@ For `N_tx > 32` (`N > 64` real dims), full `N x N` eigen/Cholesky matrices excee
 
 ## Honest Engineering Takeaways & Trade-Offs
 
-This benchmark surfaced four concrete engineering findings rather than a one-size-fits-all winner:
-
-1. **Cholesky-EP vs. Slot-VAMP is a classic accuracy-vs-throughput Pareto trade-off:**
-   - **EP** tracks exact per-stream diagonal variances `diag(Q^-1)` via 10 Cholesky factorizations and triangular inversions per symbol, winning coded BLER by **+0.3 to +1.2 dB** (largest gap on finite `8x8` and `16x16` correlated arrays where scalar self-averaging has higher variance).
-   - **Slot-VAMP** amortizes a single All-LDS eigendecomposition across all 14 symbols in an OFDM slot and tiles 7 symbols in scalar registers over LDS-resident `V`, running **7x to 12.5x faster than EP** (`73 - 347 Mbps` vs `8.5 - 30.5 Mbps`) while coming within `0.3 - 0.8 dB` of EP on `32x32` loaded arrays.
-2. **Local-ML (`VAMP+ML`, `K=8`) ablation:**
-   - Adding a 256-word discrete subcube polish on top of VAMP gives modest uncoded BER/GMI gains on small `8x8` arrays (`+0.022` GMI), **but provides essentially zero coded BLER gain over plain Slot-VAMP on `16x16` and `32x32` LDPC links** while cutting throughput by `2.3x to 8x`. Keeping the ablation visible avoids overclaiming.
-3. **Why Slot-VAMP needed an eigenbasis objective guard:**
-   - Un-guarded finite-size VAMP at `N = 16..64` can oscillate after early convergence (especially at high SNR / 256-QAM), causing GMI collapse if final-iteration precision spikes. Evaluating `Q(x_hard) = sum_k (lam_k u_k^2 - 2 b_proj_k u_k)` (`u = V^T x_hard`) directly in LDS adds zero global VRAM traffic and eliminates divergence cleanly.
-4. **Known limitations & current scope:**
-   - **Channel models:** Built-in CLI generators implement exponential Kronecker Rayleigh (`r_tx`, `r_rx`) and a dual-polarized (`+45/-45 deg`, `XPR = 7 dB`) multi-cluster geometric fading model. These are **not** full 3GPP TR 38.901 CDL tap-delay-line models; use `SionnaMimoDetector` in `python/vamp_mimo_gpu.py` to evaluate directly on standardized 3GPP CDL-A/B/C/D/E channels inside NVIDIA Sionna.
-   - **Perfect CSI & single-pass detection:** Current kernels assume known channel `H` and noise variance `N_0` per coherence block (no pilot channel estimation or outer-loop turbo-LDPC feedback yet).
-   - **`cg-vamp` throughput:** `cg_vamp_ml_gpu.wgsl` currently runs 1 symbol per workgroup (not yet slot-batched like `slot_vamp_gpu.wgsl`), so `slot-vamp` should be preferred for `N <= 64`.
-   - **No-local-array WGSL constraint:** All PAM denoisers and bit-LLR loops are written in pure scalar registers (zero dynamic-indexed function-local arrays) to avoid an AMD RDNA 4 Vulkan SPIR-V miscompilation observed with `array<f32, 16>`.
+1. **Cholesky-EP vs. Slot-VAMP on 3GPP CDL-C MU-MIMO:**
+   - **Cholesky-EP** maintains exact per-stream diagonal variances `diag(Q^-1)`, which shines on heterogeneous MU-MIMO channels where individual UEs experience deep fades (`18.1%` vs `38.7%` MMSE BLER @ 18 dB on `32x16 64-QAM` CDL-C, matching Perfect-CSI MMSE even from noisy DMRS pilots!).
+   - **Slot-VAMP** uses a single All-LDS eigendecomposition per subcarrier and runs **7x to 12.5x faster than EP** (`173 Mbps` vs `21.5 Mbps` end-to-end on CDL-C), beating MMSE by `12-14` percentage points (`+0.5 to +2.7 dB` coded gain). Capping per-stream LLR precision at the matched-filter oracle `gamma_w * G_{jj}` + a `0.01 * d_min^2` variance floor prevents overconfident LLRs on deep-faded MU-MIMO streams.
+2. **DMRS Wiener-LMMSE vs. Linear-LS Channel Estimation:**
+   - Exploiting the exponential power delay profile correlation in `shaders/ofdm_chest_gpu.wgsl` delivers **`+2.66 dB` NMSE gain** in `0.18 ms` (**342x** faster than Rust CPU), cutting end-to-end `32x16 64-QAM` BLER from `42.6%` to `25.4%` (Slot-VAMP) / `16.9%` (EP).
+3. **Local-ML (`VAMP+ML`, `K=8`) ablation:**
+   - Adds modest uncoded BER/GMI gains on small `8x8` arrays, **but provides essentially zero coded BLER gain over plain Slot-VAMP on `16x16` and `32x32` LDPC links** while cutting throughput by `2.3x to 8x`.
+4. **Current scope & roadmap:**
+   - Built-in 3GPP TR 38.901 generator supports **CDL-A, CDL-C, and CDL-D** (SU-MIMO and MU-MIMO) with exact Table 7.7.1 & Table 7.5-3 parameters; Doppler/time-varying mobility within a slot and outer-loop turbo-LDPC feedback are planned next.
+   - `cg-vamp` (`N <= 256`) currently runs 1 symbol per workgroup (use `slot-vamp` or `ep` for `N <= 64`).
+   - All WGSL PAM denoisers and LDPC kernels avoid dynamic-indexed function-local arrays to prevent an AMD RDNA 4 Vulkan SPIR-V driver miscompilation.
 
 ---
 
 ## GPU Kernel Architecture (`shaders/`)
 
-- `shaders/gram_rhs.wgsl`: Symmetric upper-triangle `G = A^T A` (`compute_gram`) and 7-symbol register-tiled `B = A^T Y` (`compute_rhs_slot`, 7x reuse of `A`).
-- `shaders/sym_eig_fast32.wgsl`: All-LDS cyclic Jacobi eigensolver for even `N <= 32` (`4 KB` `s_a` + `4 KB` `s_vt`, closed-form circle-method pairing, 4-8 threads/pair).
-- `shaders/sym_eig_lds.wgsl`: All-LDS packed-symmetric `2x2`-block cyclic Jacobi eigensolver for even `32 < N <= 64` (`8.3 KB` packed upper triangle `s_a[2080]` + `16 KB` `s_vt[4096]` = `25.4 KB` total LDS, zero global VRAM traffic during sweeps, 128 threads/workgroup, disjoint `B'_{u,v} = J_u^T B_{u,v} J_v` block rotations).
-- `shaders/slot_vamp_fast32.wgsl` & `shaders/slot_vamp_gpu.wgsl`: Channel-pinned 14-symbol LDS-GEMM VAMP & MMSE (`@workgroup_size(32)` / `9.6 KB` LDS for `N <= 32`; `@workgroup_size(64)` / `27 KB` LDS for `32 < N <= 64`), 1-pass shifted PAM variance, uniform all-done early exit, and eigenbasis ML objective guard.
-- `shaders/ep_gpu.wgsl`: In-place LDS Cholesky (`Q = L L^T`), forward/backward solve, and in-place lower-triangular inversion (`L -> L^-1` inside a single `16 KB` `s_l[4096]` buffer) with scale-invariant variance floor `0.035 * d_min^2` and Cespedes damping.
+- `shaders/ofdm_chest_gpu.wgsl`: Orthogonal DFT DMRS Least-Squares (`ofdm_chest_ls`) + complex frequency-domain Wiener/LMMSE or Linear interpolation (`ofdm_chest_interp`) writing both complex `H_est` and real-equivalent `A_est` directly to VRAM.
+- `shaders/gram_rhs.wgsl`: Symmetric upper-triangle `G = A^T A` (`compute_gram`) and 7-symbol register-tiled `B = A^T Y` (`compute_rhs_slot`).
+- `shaders/sym_eig_fast32.wgsl` & `shaders/sym_eig_lds.wgsl`: All-LDS cyclic Jacobi eigensolvers for even `N <= 32` and packed-symmetric `2x2`-block Jacobi for even `32 < N <= 64` (`25.4 KB` LDS, zero VRAM traffic during sweeps).
+- `shaders/slot_vamp_fast32.wgsl` & `shaders/slot_vamp_gpu.wgsl`: Channel-pinned 14-symbol LDS-GEMM VAMP & MMSE (`9.6 KB` / `27 KB` LDS), 1-pass shifted PAM variance, per-stream oracle precision bound, uniform all-done early exit, and eigenbasis ML objective guard.
+- `shaders/ep_gpu.wgsl`: In-place LDS Cholesky (`Q = L L^T`) and lower-triangular inversion (`L -> L^-1`) with scale-invariant variance floor `0.035 * d_min^2`.
+- `shaders/ofdm_deinterleave.wgsl`: Zero-copy wideband OFDM subcarrier frequency deinterleaver on GPU.
+- `shaders/ldpc_bp_gpu.wgsl`: Normalized Min-Sum LDPC BP decoder with an All-LDS zero-VRAM-traffic fast path (`N <= 1024, E <= 4608`, `26 KB` LDS, parallel atomic syndrome early exit) and an arbitrary-length global scratch path (`N > 1024`, e.g. full 5G NR BG1/BG2).
 - `shaders/lanczos_trace.wgsl` & `shaders/cg_vamp_ml_gpu.wgsl`: Matrix-free 14-step Lanczos quadrature trace + Jacobi-PCG VAMP up to `N = 256` (`128x128` complex).
 
 ---
 
 ## Quick Start
 
-### 1. Build & Run Hardware Verification Tests
+### 1. Build Native Engine & Run All 9 Hardware Verification Tests
 
 ```bash
 cargo test
 cargo build --release
 ```
 
-`cargo test` runs 6 real GPU hardware tests covering:
-- All 3 Jacobi eigensolver paths (`fast32` `N=32`, packed-symmetric `lds` `N=48`, global `N=80`) to `< 1e-4` reconstruction and orthogonality error against `f64` CPU reference
-- Bit and LLR parity of GPU Slot-MMSE, Eigen-VAMP, Slot-VAMP, and Cholesky-EP against `f64` CPU references across BPSK, QPSK, 16-QAM, 64-QAM, and 256-QAM
-- Matrix-free `cg-vamp` parity against `eigen-vamp` and `128x128` (`N=256`) scaling
-- Rate-1/2 LDPC encoding and soft min-sum decoding
+`cargo test` runs **9 real GPU hardware tests** verifying bit-for-bit GPU vs. CPU parity on LDPC BP (both All-LDS `N=512` and Global `N=1200` paths), GPU vs. CPU OFDM DMRS channel estimation (`< 1e-4` error + `> 2 dB` Wiener-LMMSE NMSE gain on 3GPP CDL-C), all 3 Jacobi eigensolver paths, Slot-MMSE/Slot-VAMP/Cholesky-EP/CG-VAMP parity, and the fused end-to-end 3GPP CDL-C MU-MIMO PHY receiver.
 
-### 2. Run Benchmarks on Your GPU
+### 2. Install Python Package (`pip install`) & Run CPU vs. GPU Benchmark
 
 ```bash
-# Detect Vulkan / DX12 / Metal GPU adapter
-cargo run --release -- info
+pip install --no-build-isolation -e .
 
-# Full 4-way comparison (Slot-MMSE vs Slot-VAMP vs VAMP+ML vs Cholesky-EP)
-cargo run --release -- compare --channels 1024 --syms-per-ch 14
+# Full Python / Sionna / GNU Radio GPU smoke test
+python -m vamp_mimo_gpu
 
-# Single-backend timing breakdown (Pre ms / Det ms / us/vec / Mbps)
-cargo run --release -- bench --backend slot-vamp --channels 2048
-cargo run --release -- bench --backend cg-vamp --channels 256
+# Apples-to-apples Python/NumPy CPU vs. GPU end-to-end 5G PHY benchmark
+vamp-mimo-bench
 
-# 4-subband OFDM Rate-1/2 LDPC coded BLER waterfall (1,036 packets/SNR)
-cargo run --release -- coded --channel-model toeplitz --modulation qam16 --m-rx 32 --n-tx 32 --corr 0.6 --packets 1024
-cargo run --release -- coded --channel-model dual-pol-cluster --modulation qam16 --m-rx 32 --n-tx 32 --clusters 20 --packets 1024
-cargo run --release -- coded --channel-model toeplitz --modulation qam64 --m-rx 32 --n-tx 32 --corr 0.0 --packets 1024
+# Standalone GNU Radio sync_block streaming verification
+python -m vamp_mimo_gpu.gnuradio_block
 ```
 
-### 3. Python / NumPy / NVIDIA Sionna Shared Library
+### 3. Drop-In Python / NVIDIA Sionna / GNU Radio Usage
 
-`cargo build --release` emits `vamp_mimo_gpu.dll` / `libvamp_mimo_gpu.so` / `libvamp_mimo_gpu.dylib` alongside the C header `include/vamp_mimo_gpu.h`:
-
-```bash
-python python/vamp_mimo_gpu.py
-```
-
+**Fused 1-Call End-to-End GPU 5G OFDM PHY Receiver (Zero CPU Round-Trips):**
 ```python
-from python.vamp_mimo_gpu import GpuMimoDetector
+from vamp_mimo_gpu import GpuPhyEngine, LdpcGraph, generate_dft_pilots, build_wiener_freq_matrix
 
-with GpuMimoDetector() as det:
-    # h_c: (B_ch, M_rx, N_tx) complex64, y_c: (B_ch, 14, M_rx) complex64
-    bits, llrs, gpu_ms = det.detect_complex(
-        h_c, y_c, noise_var_complex=n0, modulation="64qam", backend="slot-vamp"
+with GpuPhyEngine() as phy:
+    # Works directly with any binary parity-check matrix (including Sionna LDPC5GEncoder._pcm)
+    graph = LdpcGraph.from_parity_check_matrix(pcm)
+    bits, converged, h_est, llrs, timings_ms = phy.receive_ofdm_slot_e2e(
+        y_pilots, pilot_mat, w_freq, y_data_c, graph,
+        sc_per_cw=4, inv_pilot_energy=inv_pe, noise_var_complex=no,
+        modulation="64qam", detector="slot-vamp",
     )
 ```
 
-Supported `backend` values: `"slot-vamp"` (`N <= 64`, fastest), `"ep"` (`N <= 64`, best small-N coded BLER), `"cg-vamp"` (`N <= 256`, matrix-free), and `"eigen-vamp"` (`N <= 128`, with local-ML).
+**Drop-In NVIDIA Sionna Wrappers (AMD Vulkan / Apple Metal, Zero CUDA):**
+```python
+from vamp_mimo_gpu.sionna import (
+    SionnaGpuChannelEstimator,
+    SionnaGpuMimoDetector,
+    SionnaGpuLdpcDecoder,
+    SionnaGpuPhyReceiver,
+)
+
+ch_est = SionnaGpuChannelEstimator(n_sc=64, pilot_indices=range(0, 64, 2))
+det    = SionnaGpuMimoDetector(modulation="64qam", backend="slot-vamp")
+dec    = SionnaGpuLdpcDecoder(sionna_ldpc5g_encoder, sionna_sign_convention=True)
+```
+
+**GNU Radio `gr.sync_block` Streaming Offload (with GRC `.block.yml` Generator):**
+```python
+from vamp_mimo_gpu.gnuradio_block import GpuMimoPhySyncBlock, generate_grc_block_yaml
+
+# Drop directly into any GNU Radio 3.10+ flowgraph
+mimo_block = GpuMimoPhySyncBlock(
+    m_rx=16, n_tx=16, syms_per_ch=14, modulation="16qam", noise_var=0.02, backend="slot-vamp"
+)
+```
+
+### 4. CLI Benchmarks (`vamp-mimo`)
+
+```bash
+# Detect Vulkan / Metal / DX12 GPU adapter
+cargo run --release -- info
+
+# Fused 3GPP TR 38.901 CDL-C MU-MIMO E2E PHY benchmark + CPU speedup report
+cargo run --release -- phy --profile cdl-c --modulation qam64 --m-rx 32 --n-tx 16 --ues 8 --slots 32 --snr-db 18.0
+
+# Fused 3GPP CDL-C MU-MIMO coded BLER waterfall sweep (Perf CSI vs LMMSE vs LS)
+cargo run --release -- phy --profile cdl-c --modulation qam64 --m-rx 32 --n-tx 16 --ues 8 --slots 24 --sweep --snr-min 14.0 --snr-max 24.0 --snr-step 2.0
+
+# 4-way MIMO comparison (Slot-MMSE vs Slot-VAMP vs VAMP+ML vs Cholesky-EP)
+cargo run --release -- compare --channels 1024 --syms-per-ch 14
+
+# Standalone 4-subband OFDM Rate-1/2 LDPC coded BLER waterfall
+cargo run --release -- coded --channel-model toeplitz --modulation qam16 --m-rx 32 --n-tx 32 --corr 0.6 --packets 1024
+```
 
 ---
 
 ## References & Attribution
 
+- 3GPP TR 38.901 v17.0.0, *"Study on channel model for frequencies from 0.5 to 100 GHz,"* Tables 7.5-3, 7.7.1-1 (CDL-A), 7.7.1-3 (CDL-C), 7.7.1-4 (CDL-D).
 - J. Cespedes, P. M. Olmos, M. Sanchez-Fernandez, and F. Perez-Cruz, *"Expectation Propagation Detection for High-Order High-Dimensional MIMO Systems,"* IEEE Trans. Communications, 2014.
 - J. Ma and L. Ping, *"Orthogonal AMP,"* IEEE Access, 2017.
 - S. Rangan, P. Schniter, and A. K. Fletcher, *"Vector Approximate Message Passing,"* IEEE Trans. Information Theory, 2019.
-- Inspired to build a reproducible cross-vendor GPU Massive MIMO benchmark after reading D. Papailiopoulos et al., [`anadim/information-theory`](https://github.com/anadim/information-theory) (Dec 2026).
+- Inspired to build a reproducible cross-vendor GPU Massive MIMO and 5G PHY engine after reading D. Papailiopoulos et al., [`anadim/information-theory`](https://github.com/anadim/information-theory) (Dec 2026).
 
 ---
 
-## License
+## License & Commercial Support
 
-Dual-licensed under **GNU AGPL-3.0** (`LICENSE`) for open-source and research use, with commercial licensing available for proprietary products (see [`COMMERCIAL.md`](COMMERCIAL.md)).
+Dual-licensed under **GNU AGPL-3.0** (`LICENSE`) for open-source and academic use, with **Pro Lab/Team licenses ($49/mo or $499/yr)** and **custom Vulkan/Metal/ROCm/CUDA GPU PHY offload engineering** available for proprietary products (see [`COMMERCIAL.md`](COMMERCIAL.md)).

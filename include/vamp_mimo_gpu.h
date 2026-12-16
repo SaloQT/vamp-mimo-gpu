@@ -24,6 +24,11 @@ typedef struct VampMimoHandle VampMimoHandle;
 #define VAMP_BACKEND_SLOT_VAMP  2u /* Channel-pinned 14-symbol LDS-GEMM VAMP (even N <= 64) */
 #define VAMP_BACKEND_EP         3u /* In-place LDS Cholesky Expectation Propagation (N <= 64) */
 
+/* Fused PHY Detector IDs (for vamp_mimo_phy_slot_rx) */
+#define VAMP_PHY_DET_SLOT_MMSE 0u
+#define VAMP_PHY_DET_SLOT_VAMP 1u
+#define VAMP_PHY_DET_EP        2u
+
 VampMimoHandle* vamp_mimo_create(void);
 void vamp_mimo_destroy(VampMimoHandle* handle);
 
@@ -57,6 +62,96 @@ int32_t vamp_mimo_detect_batch(
     uint8_t* out_bits,
     float* out_llrs,
     double* out_compute_ms
+);
+
+/*
+ * Batched GPU Normalized Min-Sum LDPC Belief-Propagation decoder.
+ *   check_ptr: [m + 1], edge_var: [num_edges], var_ptr: [n + 1], var_edges: [num_edges]
+ *   in_llrs: [num_codewords * n] float32 (log(P(b=1)/P(b=0)))
+ *   out_bits: [num_codewords * n] uint8 (0 or 1)
+ *   out_converged: optional [num_codewords] uint8 (0 or 1)
+ */
+int32_t vamp_mimo_decode_ldpc_batch(
+    const VampMimoHandle* handle,
+    const uint32_t* check_ptr,
+    const uint32_t* edge_var,
+    const uint32_t* var_ptr,
+    const uint32_t* var_edges,
+    uint32_t n,
+    uint32_t m,
+    uint32_t num_edges,
+    const float* in_llrs,
+    uint32_t num_codewords,
+    uint32_t max_iters,
+    float norm_factor,
+    uint8_t* out_bits,
+    uint8_t* out_converged,
+    double* out_compute_ms
+);
+
+/*
+ * Batched GPU OFDM DMRS Channel Estimator (Orthogonal DFT LS + Frequency Wiener/LMMSE or Linear).
+ * All complex buffers use interleaved [re, im] float32 layout (binary-compatible with complex64).
+ * out_h_est_c and out_a_est_real may individually be NULL.
+ */
+int32_t vamp_mimo_estimate_channel_ofdm(
+    const VampMimoHandle* handle,
+    const float* y_pilots,
+    const float* pilot_mat,
+    const float* w_freq,
+    uint32_t m_rx,
+    uint32_t n_tx,
+    uint32_t l_pilots,
+    uint32_t n_pilots,
+    uint32_t n_sc,
+    uint32_t num_slots,
+    float inv_pilot_energy,
+    float real_scale,
+    float* out_h_est_c,
+    float* out_a_est_real,
+    double* out_compute_ms
+);
+
+/*
+ * Fused end-to-end GPU-resident 5G OFDM PHY receiver (zero host round-trips):
+ *   DMRS ChEst -> Soft-Output MIMO -> Wideband Frequency Deinterleave -> LDPC BP.
+ * override_a_real, out_converged, out_h_est_c, out_cw_llrs, and out_stage_ms ([3] double:
+ * [chest_ms, mimo_ms, ldpc_ms]) may individually be NULL.
+ */
+int32_t vamp_mimo_phy_slot_rx(
+    const VampMimoHandle* handle,
+    const float* y_pilots,
+    const float* pilot_mat,
+    const float* w_freq,
+    const float* y_data_real,
+    const float* override_a_real,
+    const uint32_t* check_ptr,
+    const uint32_t* edge_var,
+    const uint32_t* var_ptr,
+    const uint32_t* var_edges,
+    uint32_t n_code,
+    uint32_t m_checks,
+    uint32_t num_edges,
+    uint32_t m_rx,
+    uint32_t n_tx,
+    uint32_t l_pilots,
+    uint32_t n_pilots,
+    uint32_t n_sc,
+    uint32_t syms_per_slot,
+    uint32_t num_slots,
+    uint32_t sc_per_cw,
+    float inv_pilot_energy,
+    float real_scale,
+    float sigma_w2,
+    uint32_t constellation_id,
+    uint32_t phy_detector_id,
+    uint32_t ldpc_iters,
+    float ldpc_norm,
+    uint8_t* out_decoded_bits,
+    uint8_t* out_converged,
+    float* out_h_est_c,
+    float* out_cw_llrs,
+    double* out_stage_ms
 );
 
 #ifdef __cplusplus

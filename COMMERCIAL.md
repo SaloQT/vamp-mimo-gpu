@@ -1,24 +1,40 @@
-# Commercial Licensing & Custom Baseband Engineering
+# Commercial Licensing & Custom GPU PHY Engineering
 
-`vamp-mimo-gpu` is available under a **dual-license model**:
+`vamp-mimo-gpu` is available under a **dual-license model** plus fixed-scope GPU offload engineering for wireless, SDR, defense, satellite, and OpenRAN teams avoiding NVIDIA CUDA / Aerial lock-in.
 
-- **Open Source:** GNU Affero General Public License v3.0 (`LICENSE`) for academic research, evaluation, and AGPL-compatible projects.
-- **Commercial License:** Available for closed-source or proprietary products where AGPL-3.0 terms do not fit your distribution or customer requirements.
+---
 
-## Scope & Custom Engineering
+## Pricing Tiers
 
-If you are evaluating `vamp-mimo-gpu` for proprietary software-defined radio, GPU-RAN, satellite modem, or wireless simulation tooling, commercial support is available for:
+| Tier | Price | What You Get |
+|---|---:|---|
+| **Open Source (AGPL-3.0)** | Free | Full Rust + WGSL source, CLI benchmarks, Python/Sionna/GNU Radio bindings for open-source & academic research under `LICENSE`. |
+| **Pro Lab / Commercial Seat** | **$49 / mo** or **$499 / yr** per seat | Commercial closed-source license (no AGPL copyleft obligations) for the end-to-end cross-vendor GPU 5G PHY engine (OFDM DMRS ChEst + Soft MIMO + LDPC BP + Sionna & GNU Radio blocks), prebuilt native binaries (Windows/Linux/macOS), and priority bug/integration support. |
+| **Team / Site License** | **$2,400 / yr** (up to 10 seats) | Organization-wide commercial license, CI/wheel builds for your target OS + GPU fleet (AMD Radeon/Instinct, Apple M-series, Intel, NVIDIA), and direct engineering Slack/email channel. |
+| **Custom GPU Block Offload** | **$5,000 - $15,000** fixed scope | One production-grade custom GPU DSP/PHY block (Vulkan/WGSL, Metal, ROCm/HIP, or CUDA) + C ABI + Python/GNU Radio/srsRAN/OAI wrapper + bit-exact CPU reference & hardware benchmark report. |
+| **Full GPU PHY Pipeline Offload** | **$20,000 - $60,000** fixed scope | End-to-end GPU-resident TX/RX baseband pipeline with persistent VRAM ring buffers, real-time SDR/USRP/DPDK streaming, custom waveform/FEC kernels, and hardware-in-the-loop latency certification. |
 
-- Commercial source/SDK licensing of the Rust + WGSL (`Vulkan / DX12 / Metal`) engine, C ABI, and Python/Sionna bindings
-- Custom kernel engineering (persistent VRAM ring buffers, slot-batched CG-VAMP for `N > 64`, native ROCm/HIP or CUDA ports, FP16/mixed-precision tuning)
-- Integration with **NVIDIA Sionna**, **srsRAN**, **OpenAirInterface**, or **GNU Radio**
-- Imperfect CSI / pilot channel estimation, custom constellations (1024-QAM / APSK), and iterative turbo-MIMO feedback
+---
 
-## Benchmark on Your Channel Data
+## What We Build for Customers
 
-Send anonymized test channel matrices or Sionna/3GPP link parameters and we can run a reproducible BER, soft-LLR GMI, coded BLER, and GPU latency report comparing MMSE, Slot-VAMP, and Cholesky-EP on your workload.
+- **NVIDIA Sionna non-CUDA acceleration:** Drop-in AMD Vulkan & Apple Metal acceleration for teams stuck on CPU fallback or tired of renting cloud NVIDIA GPUs daily.
+- **GNU Radio / SDR / CubeSat / Drone modem offload:** Real-time `gr.sync_block` and C++ OOT blocks moving heavy MIMO, OFDM equalization, LDPC/Polar FEC, polyphase channelizers, and matched-filter correlation onto edge AMD/Apple/Intel/NVIDIA GPUs.
+- **srsRAN / OpenAirInterface / OpenRAN L1 offload:** Cross-vendor Vulkan/ROCm/HIP alternatives to NVIDIA Aerial (`~$4,500/GPU/yr` + H100/Grace Hopper hardware) for PUSCH DMRS channel estimation, soft-output MIMO detection, and 5G NR BG1/BG2 LDPC decoding.
+- **Custom waveforms & advanced PHY:** 1024-QAM / APSK demapping, OTFS / Zak-OTFS equalizers, iterative turbo-MIMO-LDPC receivers, and persistent zero-copy VRAM pipelines.
+
+---
+
+## Free 48-Hour Benchmark Audit
+
+Send anonymized channel matrices, Sionna link config, or GNU Radio block specs (no proprietary IP required). Within 48 hours we will return a reproducible report measuring:
+- End-to-end GPU vs. CPU latency and throughput (`ms` and `Mbps`) on cross-vendor hardware
+- Coded BLER / BER / GMI / NMSE comparison on your exact SNR and channel profile
+- Concrete fixed-price scope and timeline if custom integration makes sense
+
+---
 
 ## Contact
 
-- X: [@SalohQT](https://x.com/SalohQT) (DM open)
-- GitHub: [https://github.com/SaloQT/vamp-mimo-gpu](https://github.com/SaloQT/vamp-mimo-gpu) (issues welcome for public technical questions)
+- **X (fastest):** [@SalohQT](https://x.com/SalohQT) (DMs open to everyone)
+- **GitHub:** [https://github.com/SaloQT/vamp-mimo-gpu](https://github.com/SaloQT/vamp-mimo-gpu) (open an issue for public technical questions)

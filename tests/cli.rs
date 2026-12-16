@@ -3,13 +3,20 @@
 use std::process::Command;
 
 use vamp_mimo_gpu::bit_error_rate;
+use vamp_mimo_gpu::cdl_3gpp::{
+    CdlProfile, generate_3gpp_cdl_mumimo_ofdm_slot, generate_3gpp_cdl_ofdm_slot,
+};
+use vamp_mimo_gpu::chest::{
+    build_linear_ls_freq_matrix, build_wiener_freq_matrix, estimate_ofdm_channel_cpu,
+    generate_dft_pilots,
+};
 use vamp_mimo_gpu::constellation::{
     Constellation, Rng, compute_gmi, generate_channel, generate_dualpol_cluster_channel,
 };
 use vamp_mimo_gpu::cpu_ref::{
     detect_ep_cpu, detect_mmse_cpu, detect_vamp_ml_cpu, precompute_eigen_channel,
 };
-use vamp_mimo_gpu::gpu::{GpuMimoEngine, SolverBackend};
+use vamp_mimo_gpu::gpu::{GpuMimoEngine, PhyDetectorKind, PhySlotConfig, SolverBackend};
 use vamp_mimo_gpu::ldpc::LdpcCode;
 
 #[test]
@@ -613,4 +620,457 @@ fn gpu_slot_vamp_and_ep_match_cpu_and_beat_mmse() {
             "{label}: Ep single vs compare4 bits"
         );
     }
+}
+
+#[test]
+fn gpu_ldpc_bp_matches_cpu_bit_for_bit_on_lds_and_global_paths() {
+    let engine = GpuMimoEngine::new().expect("init GPU");
+    let mut rng = Rng::new(4242);
+
+    // Cover both All-LDS fast path (N=512 <= 1024) and Global 5G-BG path (N=1200 > 1024)
+    for (k_info, num_cw, tag) in [
+        (256usize, 64usize, "All-LDS"),
+        (600usize, 32usize, "Global"),
+    ] {
+        let code = LdpcCode::rate_half(k_info, 0x51A0_CAFE);
+        let graph = code.to_csr_csc();
+        let n_code = code.n;
+
+        let snr_lin = 10.0_f64.powf(3.2 / 10.0);
+        let noise_std = (1.0 / (2.0 * snr_lin)).sqrt();
+
+        let mut all_cw = Vec::with_capacity(num_cw * n_code);
+        let mut all_llrs = Vec::with_capacity(num_cw * n_code);
+        let mut cpu_bits = Vec::with_capacity(num_cw * n_code);
+        let mut cpu_conv = Vec::with_capacity(num_cw);
+
+        for _ in 0..num_cw {
+            let info: Vec<u8> = (0..k_info).map(|_| rng.bit()).collect();
+            let cw = code.encode(&info);
+            assert!(code.syndrome_ok(&cw));
+            let mut cw_llrs = Vec::with_capacity(n_code);
+            for &b in &cw {
+                let x = if b == 1 { 1.0 } else { -1.0 };
+                let y = x + noise_std * rng.normal();
+                cw_llrs.push((2.0 * y / (noise_std * noise_std)) as f32);
+            }
+            let (dec, ok) = code.decode_min_sum(&cw_llrs, 25, 0.75);
+            all_cw.extend_from_slice(&cw);
+            all_llrs.extend_from_slice(&cw_llrs);
+            cpu_bits.extend_from_slice(&dec);
+            cpu_conv.push(ok);
+        }
+
+        let gpu = engine
+            .decode_ldpc_batch(&graph, &all_llrs, num_cw, 25, 0.75, false)
+            .expect("gpu ldpc decode");
+
+        assert_eq!(
+            gpu.converged, cpu_conv,
+            "{tag} LDPC convergence mismatch between GPU and CPU"
+        );
+        assert_eq!(
+            gpu.bits, cpu_bits,
+            "{tag} LDPC decoded bits mismatch between GPU and CPU"
+        );
+        let failed = (0..num_cw)
+            .filter(|&i| {
+                gpu.bits[i * n_code..(i + 1) * n_code] != all_cw[i * n_code..(i + 1) * n_code]
+            })
+            .count();
+        assert!(
+            failed * 50 <= num_cw,
+            "{tag} LDPC BLER unexpectedly high: {failed}/{num_cw}"
+        );
+    }
+}
+
+#[test]
+fn gpu_ofdm_chest_matches_cpu_and_lmmse_beats_ls_on_3gpp_cdl() {
+    let engine = GpuMimoEngine::new().expect("init GPU");
+    let mut rng = Rng::new(38901);
+
+    let m_rx = 16usize;
+    let n_tx = 8usize;
+    let n_sc = 64usize;
+    let sc_spacing_hz = 30_000.0;
+    let tau_rms_sec = 300e-9;
+    let snr_db = 16.0;
+    let snr_lin = 10.0_f64.powf(snr_db / 10.0);
+
+    // 1. Verify all 3 official 3GPP TR 38.901 profiles normalize power & exhibit frequency selectivity
+    for profile in [CdlProfile::CdlA, CdlProfile::CdlC, CdlProfile::CdlD] {
+        let slot = generate_3gpp_cdl_ofdm_slot(
+            &mut rng,
+            profile,
+            m_rx,
+            n_tx,
+            n_sc,
+            sc_spacing_hz,
+            tau_rms_sec,
+            snr_db,
+        );
+        let mean_pow: f64 = slot
+            .h_complex_f32
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| (c[0] as f64).powi(2) + (c[1] as f64).powi(2))
+            .sum::<f64>()
+            / (n_sc * m_rx * n_tx) as f64;
+        let expected_pow = snr_lin / n_tx as f64;
+        assert!(
+            ((mean_pow - expected_pow) / expected_pow).abs() < 1e-3,
+            "{profile:?} power normalization mismatch: {mean_pow} vs {expected_pow}"
+        );
+        // Subcarrier 0 vs Subcarrier 32 must differ (frequency-selective wideband channel)
+        let stride = m_rx * n_tx * 2;
+        let diff_sq: f64 = slot.h_complex_f32[..stride]
+            .iter()
+            .zip(slot.h_complex_f32[32 * stride..33 * stride].iter())
+            .map(|(&a, &b)| ((a - b) as f64).powi(2))
+            .sum();
+        assert!(
+            diff_sq > 0.1 * expected_pow * (m_rx * n_tx) as f64,
+            "{profile:?} lacks expected frequency selectivity across 960 kHz"
+        );
+    }
+
+    // 2. Verify GPU DMRS LS + Wiener/LMMSE vs CPU reference & Wiener gain over Linear LS on CDL-C
+    let num_slots = 4usize;
+    let pilot_indices: Vec<usize> = (0..n_sc).step_by(2).collect();
+    let n_pilots = pilot_indices.len();
+    let l_pilots = n_tx;
+    let pilot_power = 2.0;
+    let (pilot_mat, pilot_energy) = generate_dft_pilots(n_tx, l_pilots, pilot_power);
+    let inv_pe = 1.0 / pilot_energy;
+    let real_scale = std::f64::consts::FRAC_1_SQRT_2;
+
+    let ls_noise_var = 1.0 / (pilot_energy * (snr_lin / n_tx as f64));
+    let w_wiener = build_wiener_freq_matrix(
+        n_sc,
+        &pilot_indices,
+        sc_spacing_hz,
+        tau_rms_sec,
+        ls_noise_var,
+    );
+    let w_lin = build_linear_ls_freq_matrix(n_sc, &pilot_indices);
+
+    let mut h_true = Vec::with_capacity(num_slots * n_sc * m_rx * n_tx * 2);
+    let mut y_pilots = Vec::with_capacity(num_slots * n_pilots * m_rx * l_pilots * 2);
+    let noise_std = (0.5_f64).sqrt();
+
+    for _ in 0..num_slots {
+        let slot = generate_3gpp_cdl_mumimo_ofdm_slot(
+            &mut rng,
+            CdlProfile::CdlC,
+            m_rx,
+            n_tx,
+            4,
+            n_sc,
+            sc_spacing_hz,
+            tau_rms_sec,
+            snr_db,
+        );
+        for &pk in &pilot_indices {
+            let h_base = pk * m_rx * n_tx * 2;
+            for r in 0..m_rx {
+                for t in 0..l_pilots {
+                    let mut re = 0.0_f64;
+                    let mut im = 0.0_f64;
+                    for c in 0..n_tx {
+                        let hi = h_base + (r * n_tx + c) * 2;
+                        let pi = (c * l_pilots + t) * 2;
+                        let hr = slot.h_complex_f32[hi] as f64;
+                        let him = slot.h_complex_f32[hi + 1] as f64;
+                        let pr = pilot_mat[pi] as f64;
+                        let pim = pilot_mat[pi + 1] as f64;
+                        re += hr * pr - him * pim;
+                        im += hr * pim + him * pr;
+                    }
+                    y_pilots.push((re + noise_std * rng.normal()) as f32);
+                    y_pilots.push((im + noise_std * rng.normal()) as f32);
+                }
+            }
+        }
+        h_true.extend_from_slice(&slot.h_complex_f32);
+    }
+
+    let gpu_lmmse = engine
+        .estimate_ofdm_channel_batch(
+            &y_pilots,
+            &pilot_mat,
+            &w_wiener,
+            m_rx,
+            n_tx,
+            l_pilots,
+            n_pilots,
+            n_sc,
+            num_slots,
+            inv_pe as f32,
+            real_scale as f32,
+            false,
+        )
+        .expect("gpu lmmse chest");
+    let gpu_ls = engine
+        .estimate_ofdm_channel_batch(
+            &y_pilots,
+            &pilot_mat,
+            &w_lin,
+            m_rx,
+            n_tx,
+            l_pilots,
+            n_pilots,
+            n_sc,
+            num_slots,
+            inv_pe as f32,
+            real_scale as f32,
+            false,
+        )
+        .expect("gpu ls chest");
+
+    let (cpu_h, cpu_a) = estimate_ofdm_channel_cpu(
+        &y_pilots, &pilot_mat, &w_wiener, m_rx, n_tx, l_pilots, n_pilots, n_sc, num_slots, inv_pe,
+        real_scale,
+    );
+
+    let max_h_diff = gpu_lmmse
+        .h_est_c
+        .iter()
+        .zip(cpu_h.iter())
+        .map(|(&a, &b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    let max_a_diff = gpu_lmmse
+        .a_est_real
+        .iter()
+        .zip(cpu_a.iter())
+        .map(|(&a, &b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_h_diff < 1e-4 && max_a_diff < 1e-4,
+        "GPU vs CPU ChEst diff too large: h={max_h_diff}, a={max_a_diff}"
+    );
+
+    let true_pow: f64 = h_true.iter().map(|&v| (v as f64).powi(2)).sum();
+    let err_lmmse: f64 = gpu_lmmse
+        .h_est_c
+        .iter()
+        .zip(h_true.iter())
+        .map(|(&a, &b)| ((a - b) as f64).powi(2))
+        .sum();
+    let err_ls: f64 = gpu_ls
+        .h_est_c
+        .iter()
+        .zip(h_true.iter())
+        .map(|(&a, &b)| ((a - b) as f64).powi(2))
+        .sum();
+    let nmse_lmmse_db = 10.0 * (err_lmmse / true_pow).log10();
+    let nmse_ls_db = 10.0 * (err_ls / true_pow).log10();
+    assert!(
+        nmse_lmmse_db < nmse_ls_db - 2.0,
+        "Wiener-LMMSE ({nmse_lmmse_db:.2} dB) should beat Linear-LS ({nmse_ls_db:.2} dB) by > 2 dB"
+    );
+}
+
+#[test]
+fn gpu_fused_phy_slot_rx_recovers_3gpp_cdl_c_mumimo_packets() {
+    let engine = GpuMimoEngine::new().expect("init GPU");
+    let mut rng = Rng::new(5050);
+
+    let m_rx = 32usize;
+    let n_tx = 16usize;
+    let num_ues = 8usize;
+    let n_sc = 64usize;
+    let syms_per_slot = 6usize;
+    let num_slots = 4usize;
+    let sc_per_cw = 4usize;
+    let constellation = Constellation::Qam64;
+    let bpr = constellation.bits_per_real();
+    let m_real = 2 * m_rx;
+    let n_real = 2 * n_tx;
+    let bits_per_sym = n_real * bpr;
+    let n_code = sc_per_cw * bits_per_sym;
+    let k_info = n_code / 2;
+    let ldpc = LdpcCode::rate_half(k_info, 0x51A0_CAFE);
+    let graph = ldpc.to_csr_csc();
+
+    let snr_db = 18.0;
+    let snr_lin = 10.0_f64.powf(snr_db / 10.0);
+    let sc_spacing_hz = 30_000.0;
+    let tau_rms_sec = 300e-9;
+    let pilot_indices: Vec<usize> = (0..n_sc).step_by(2).collect();
+    let n_pilots = pilot_indices.len();
+    let l_pilots = n_tx;
+    let (pilot_mat, pilot_energy) = generate_dft_pilots(n_tx, l_pilots, 2.0);
+    let inv_pe = (1.0 / pilot_energy) as f32;
+    let ls_noise_var = 1.0 / (pilot_energy * (snr_lin / n_tx as f64));
+    let w_wiener = build_wiener_freq_matrix(
+        n_sc,
+        &pilot_indices,
+        sc_spacing_hz,
+        tau_rms_sec,
+        ls_noise_var,
+    );
+    let w_lin = build_linear_ls_freq_matrix(n_sc, &pilot_indices);
+
+    let cws_per_slot_sym = n_sc / sc_per_cw;
+    let total_cws = num_slots * syms_per_slot * cws_per_slot_sym;
+    let mut tx_cw_bits = Vec::with_capacity(total_cws * n_code);
+    let mut y_pilots = Vec::with_capacity(num_slots * n_pilots * m_rx * l_pilots * 2);
+    let mut y_data_real = Vec::with_capacity(num_slots * n_sc * syms_per_slot * m_real);
+    let noise_std = (0.5_f64).sqrt();
+
+    for _slot in 0..num_slots {
+        let cdl = generate_3gpp_cdl_mumimo_ofdm_slot(
+            &mut rng,
+            CdlProfile::CdlC,
+            m_rx,
+            n_tx,
+            num_ues,
+            n_sc,
+            sc_spacing_hz,
+            tau_rms_sec,
+            snr_db,
+        );
+        for &pk in &pilot_indices {
+            let h_base = pk * m_rx * n_tx * 2;
+            for r in 0..m_rx {
+                for t in 0..l_pilots {
+                    let mut re = 0.0_f64;
+                    let mut im = 0.0_f64;
+                    for c in 0..n_tx {
+                        let hi = h_base + (r * n_tx + c) * 2;
+                        let pi = (c * l_pilots + t) * 2;
+                        let hr = cdl.h_complex_f32[hi] as f64;
+                        let him = cdl.h_complex_f32[hi + 1] as f64;
+                        let pr = pilot_mat[pi] as f64;
+                        let pim = pilot_mat[pi + 1] as f64;
+                        re += hr * pr - him * pim;
+                        im += hr * pim + him * pr;
+                    }
+                    y_pilots.push((re + noise_std * rng.normal()) as f32);
+                    y_pilots.push((im + noise_std * rng.normal()) as f32);
+                }
+            }
+        }
+        let mut grid_bits = vec![0u8; n_sc * syms_per_slot * bits_per_sym];
+        for t in 0..syms_per_slot {
+            for grp in 0..cws_per_slot_sym {
+                let info: Vec<u8> = (0..k_info).map(|_| rng.bit()).collect();
+                let cw = ldpc.encode(&info);
+                tx_cw_bits.extend_from_slice(&cw);
+                for chunk in 0..sc_per_cw {
+                    let sc = grp + chunk * cws_per_slot_sym;
+                    let dst = (sc * syms_per_slot + t) * bits_per_sym;
+                    grid_bits[dst..dst + bits_per_sym]
+                        .copy_from_slice(&cw[chunk * bits_per_sym..(chunk + 1) * bits_per_sym]);
+                }
+            }
+        }
+        for sc in 0..n_sc {
+            let a_sc = &cdl.a_real_f32[sc * m_real * n_real..(sc + 1) * m_real * n_real];
+            for t in 0..syms_per_slot {
+                let off = (sc * syms_per_slot + t) * bits_per_sym;
+                let x = constellation.bits_to_symbols(&grid_bits[off..off + bits_per_sym]);
+                for r in 0..m_real {
+                    let mut acc = 0.0_f64;
+                    for c in 0..n_real {
+                        acc += (a_sc[r * n_real + c] as f64) * x[c];
+                    }
+                    y_data_real.push((acc + noise_std * rng.normal()) as f32);
+                }
+            }
+        }
+    }
+
+    let make_cfg = |det: PhyDetectorKind| PhySlotConfig {
+        m_rx,
+        n_tx,
+        l_pilots,
+        n_pilots,
+        n_sc,
+        syms_per_slot,
+        num_slots,
+        sc_per_cw,
+        inv_pilot_energy: inv_pe,
+        real_scale: std::f32::consts::FRAC_1_SQRT_2,
+        sigma_w2: 0.5,
+        constellation,
+        detector: det,
+        ldpc_iters: 25,
+        ldpc_norm: 0.75,
+        warmup: false,
+    };
+
+    let bler_of = |decoded: &[u8]| -> f64 {
+        let errs = (0..total_cws)
+            .filter(|&i| {
+                decoded[i * n_code..(i + 1) * n_code] != tx_cw_bits[i * n_code..(i + 1) * n_code]
+            })
+            .count();
+        errs as f64 / total_cws as f64
+    };
+
+    let ls_vamp = engine
+        .run_phy_slot_rx(
+            &y_pilots,
+            &pilot_mat,
+            &w_lin,
+            &y_data_real,
+            &graph,
+            &make_cfg(PhyDetectorKind::SlotVamp),
+            None,
+        )
+        .expect("ls + vamp");
+    let lmmse_mmse = engine
+        .run_phy_slot_rx(
+            &y_pilots,
+            &pilot_mat,
+            &w_wiener,
+            &y_data_real,
+            &graph,
+            &make_cfg(PhyDetectorKind::SlotMmse),
+            None,
+        )
+        .expect("lmmse + mmse");
+    let lmmse_vamp = engine
+        .run_phy_slot_rx(
+            &y_pilots,
+            &pilot_mat,
+            &w_wiener,
+            &y_data_real,
+            &graph,
+            &make_cfg(PhyDetectorKind::SlotVamp),
+            None,
+        )
+        .expect("lmmse + vamp");
+    let lmmse_ep = engine
+        .run_phy_slot_rx(
+            &y_pilots,
+            &pilot_mat,
+            &w_wiener,
+            &y_data_real,
+            &graph,
+            &make_cfg(PhyDetectorKind::Ep),
+            None,
+        )
+        .expect("lmmse + ep");
+
+    let b_ls_vamp = bler_of(&ls_vamp.decoded_bits);
+    let b_lmmse_mmse = bler_of(&lmmse_mmse.decoded_bits);
+    let b_lmmse_vamp = bler_of(&lmmse_vamp.decoded_bits);
+    let b_lmmse_ep = bler_of(&lmmse_ep.decoded_bits);
+
+    assert!(
+        b_lmmse_vamp < b_ls_vamp,
+        "Wiener-LMMSE+VAMP ({b_lmmse_vamp:.3}) must beat LS+VAMP ({b_ls_vamp:.3})"
+    );
+    assert!(
+        b_lmmse_vamp < b_lmmse_mmse && b_lmmse_ep < b_lmmse_mmse,
+        "Slot-VAMP ({b_lmmse_vamp:.3}) and EP ({b_lmmse_ep:.3}) must beat Slot-MMSE ({b_lmmse_mmse:.3})"
+    );
+    assert!(
+        b_lmmse_ep < 0.25,
+        "LMMSE+EP BLER on 32x16 64-QAM CDL-C @ 18 dB unexpectedly high: {b_lmmse_ep:.3}"
+    );
 }

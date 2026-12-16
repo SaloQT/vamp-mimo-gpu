@@ -64,6 +64,13 @@ fn pam_sym(cid: u32, idx: u32) -> f32 {
     return (-15.0 + 2.0 * f32(idx)) * 0.1084652289;
 }
 
+fn pam_dmin2(cid: u32) -> f32 {
+    if (cid <= 1u) { return 4.0; }
+    if (cid == 2u) { return 0.8; }
+    if (cid == 3u) { return 0.19047619; }
+    return 0.04705882;
+}
+
 fn gray_code(cid: u32, idx: u32) -> u32 {
     if (cid <= 1u) { return idx; }
     return idx ^ (idx >> 1u);
@@ -195,6 +202,19 @@ fn slot_vamp_fast32(
     workgroupBarrier();
 
     let damp = select(0.80, select(0.65, 0.50, s_cond > 30.0), s_cond > 15.0);
+    let dmin2 = pam_dmin2(cid);
+    let avg_var_floor = 0.01 * dmin2;
+    var g_jj = 1.0;
+    if (valid_ch && tid < n) {
+        var diag_val = 0.0;
+        let row_off = tid * n;
+        for (var k: u32 = 0u; k < n; k = k + 1u) {
+            let vjk = s_v[row_off + k];
+            diag_val = fma(vjk * vjk, s_lam[k], diag_val);
+        }
+        g_jj = max(diag_val, 1e-6);
+    }
+    let oracle_prec_j = gamma_w * g_jj;
     let num_tiles = (spc + 6u) / 7u;
 
     for (var tile: u32 = 0u; tile < num_tiles; tile = tile + 1u) {
@@ -398,13 +418,14 @@ fn slot_vamp_fast32(
             }
 
             if (tile_active && tid < 7u && s_done[tid] == 0u) {
-                let avg_var = s_red[tid * 32u] / f32(n);
-                let a1 = clamp(s_g1[tid] * avg_var, 1e-5, 1.0 - 1e-5);
+                let raw_avg_var = s_red[tid * 32u] / f32(n);
+                let avg_var = max(raw_avg_var, avg_var_floor);
+                let a1 = clamp(s_g1[tid] * avg_var, 1e-4, 1.0 - 1e-4);
                 s_b2[tid] = a1;
-                let g2_raw = clamp(s_g1[tid] * (1.0 - a1) / a1, 1e-5, 1e6);
+                let g2_raw = clamp(s_g1[tid] * (1.0 - a1) / a1, 1e-5, 1e5);
                 s_g2[tid] = select(g2_raw, damp * g2_raw + (1.0 - damp) * s_g2[tid], it > 0u);
-                if (it >= 3u && avg_var < 1e-5) {
-                    s_done[tid] = 1u;
+                if (it >= 3u && raw_avg_var < 1e-5) {
+                    s_done[tid] = 2u;
                 }
             }
             workgroupBarrier();
@@ -452,14 +473,16 @@ fn slot_vamp_fast32(
                 workgroupBarrier();
                 stride = stride >> 1u;
             }
-            if (tile_active && tid < 7u && it >= 3u) {
+            if (tile_active && tid < 7u && it >= 3u && s_done[tid] == 0u) {
                 if (s_red[tid * 32u] < 1e-8 * f32(n)) {
-                    s_done[tid] = 1u;
+                    s_done[tid] = 2u;
                 }
             }
             workgroupBarrier();
 
-            let eval_obj = (it <= 4u) || ((it & 1u) == 0u) || (it + 1u == params.max_iters);
+            let any_just_done = (s_done[0] == 2u) || (s_done[1] == 2u) || (s_done[2] == 2u)
+                || (s_done[3] == 2u) || (s_done[4] == 2u) || (s_done[5] == 2u) || (s_done[6] == 2u);
+            let eval_obj = (it <= 4u) || ((it & 1u) == 0u) || (it + 1u == params.max_iters) || any_just_done;
             if (eval_obj) {
                 if (tile_active && tid < n) {
                     s_buf[0u * 32u + tid] = h0;
@@ -515,7 +538,7 @@ fn slot_vamp_fast32(
 
                 if (tile_active && tid < 7u) {
                     let q_val = s_red[tid * 32u];
-                    if (tid < tile_cnt && (it == 0u || (s_done[tid] == 0u && q_val < s_best_q[tid]))) {
+                    if (tid < tile_cnt && (it == 0u || (s_done[tid] != 1u && q_val < s_best_q[tid]))) {
                         s_best_q[tid] = q_val;
                         s_best_g1[tid] = s_g1[tid];
                         s_imp[tid] = 1u;
@@ -536,6 +559,11 @@ fn slot_vamp_fast32(
                 workgroupBarrier();
             }
 
+            if (tile_active && tid < 7u && s_done[tid] == 2u) {
+                s_done[tid] = 1u;
+            }
+            workgroupBarrier();
+
             if (tile_active && tid == 0u) {
                 if ((s_done[0] & s_done[1] & s_done[2] & s_done[3] & s_done[4] & s_done[5] & s_done[6]) == 1u) {
                     s_all_done = 1u;
@@ -548,7 +576,8 @@ fn slot_vamp_fast32(
             for (var s: u32 = 0u; s < tile_cnt; s = s + 1u) {
                 let sym = ch * spc + s0_idx + s;
                 let out_base = sym * n * bpr;
-                write_sym_llrs(out_base, tid, cid, pam, bpr, s_best_r1[s * 32u + tid], s_best_g1[s]);
+                let prec_j = min(s_best_g1[s], oracle_prec_j);
+                write_sym_llrs(out_base, tid, cid, pam, bpr, s_best_r1[s * 32u + tid], prec_j);
             }
         }
         workgroupBarrier();

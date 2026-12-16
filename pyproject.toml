@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vamp-mimo-gpu"
+version = "0.2.0"
+description = "Cross-vendor GPU 5G/6G PHY accelerator (OFDM DMRS ChEst, Soft-Output MIMO VAMP/EP/MMSE, LDPC BP) on Vulkan, Metal, and DX12 with zero CUDA lock-in."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "AGPL-3.0-or-later" }
+authors = [{ name = "SaloQT" }]
+keywords = [
+    "5g",
+    "6g",
+    "mimo",
+    "ofdm",
+    "ldpc",
+    "vamp",
+    "sionna",
+    "gnuradio",
+    "sdr",
+    "vulkan",
+    "metal",
+    "wgpu",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Telecommunications Industry",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Communications",
+    "Topic :: Scientific/Engineering",
+]
+dependencies = ["numpy>=1.24"]
+
+[project.optional-dependencies]
+sionna = ["scipy>=1.10"]
+dev = ["pytest>=7.4"]
+
+[project.scripts]
+vamp-mimo-bench = "vamp_mimo_gpu.benchmark_cpu_vs_gpu:main"
+
+[project.urls]
+Homepage = "https://github.com/SaloQT/vamp-mimo-gpu"
+Repository = "https://github.com/SaloQT/vamp-mimo-gpu"
+
+[tool.setuptools]
+package-dir = { "" = "python" }
+
+[tool.setuptools.packages.find]
+where = ["python"]
+
+[tool.setuptools.package-data]
+vamp_mimo_gpu = ["*.dll", "*.so", "*.dylib"]

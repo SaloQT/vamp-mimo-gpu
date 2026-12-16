@@ -20,7 +20,72 @@ pub struct LdpcCode {
     info_rows: Vec<Vec<usize>>,
 }
 
+/// Sparse CSR (check -> edges) + CSC (var -> edges) graph representation ready for GPU upload.
+#[derive(Debug, Clone)]
+pub struct LdpcGraphCsr {
+    pub n: usize,
+    pub m: usize,
+    pub num_edges: usize,
+    pub check_ptr: Vec<u32>,
+    pub edge_var: Vec<u32>,
+    pub var_ptr: Vec<u32>,
+    pub var_edges: Vec<u32>,
+}
+
+impl LdpcGraphCsr {
+    /// Pack `[check_ptr | edge_var | var_ptr | var_edges]` into one contiguous `Vec<u32>`
+    /// and return `(packed, off_edge_var, off_var_ptr, off_var_edges)`.
+    pub fn pack_u32(&self) -> (Vec<u32>, u32, u32, u32) {
+        let off_ev = self.check_ptr.len() as u32;
+        let off_vp = off_ev + self.edge_var.len() as u32;
+        let off_ve = off_vp + self.var_ptr.len() as u32;
+        let mut buf = Vec::with_capacity(
+            self.check_ptr.len() + self.edge_var.len() + self.var_ptr.len() + self.var_edges.len(),
+        );
+        buf.extend_from_slice(&self.check_ptr);
+        buf.extend_from_slice(&self.edge_var);
+        buf.extend_from_slice(&self.var_ptr);
+        buf.extend_from_slice(&self.var_edges);
+        (buf, off_ev, off_vp, off_ve)
+    }
+}
+
 impl LdpcCode {
+    /// Export the parity-check Tanner graph in CSR + CSC format for GPU BP decoding.
+    pub fn to_csr_csc(&self) -> LdpcGraphCsr {
+        let mut check_ptr = Vec::with_capacity(self.m + 1);
+        let mut edge_var = Vec::new();
+        let mut var_edge_lists: Vec<Vec<u32>> = vec![Vec::new(); self.n];
+
+        check_ptr.push(0u32);
+        for vars in &self.check_vars {
+            for &v in vars {
+                let edge_id = edge_var.len() as u32;
+                edge_var.push(v as u32);
+                var_edge_lists[v].push(edge_id);
+            }
+            check_ptr.push(edge_var.len() as u32);
+        }
+
+        let mut var_ptr = Vec::with_capacity(self.n + 1);
+        let mut var_edges = Vec::with_capacity(edge_var.len());
+        var_ptr.push(0u32);
+        for edges in &var_edge_lists {
+            var_edges.extend_from_slice(edges);
+            var_ptr.push(var_edges.len() as u32);
+        }
+
+        LdpcGraphCsr {
+            n: self.n,
+            m: self.m,
+            num_edges: edge_var.len(),
+            check_ptr,
+            edge_var,
+            var_ptr,
+            var_edges,
+        }
+    }
+
     /// Construct a deterministic Rate-1/2 systematic LDPC code of block length
     /// `n = 2 * k` (`k` info bits, `k` parity bits), avoiding 4-cycles in `H_info`.
     pub fn rate_half(k: usize, seed: u64) -> Self {

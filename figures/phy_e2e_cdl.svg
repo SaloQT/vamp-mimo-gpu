@@ -1,0 +1,128 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 560" width="1280" height="560">
+<defs>
+  <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0%" stop-color="#0b1120"/>
+    <stop offset="100%" stop-color="#111827"/>
+  </linearGradient>
+</defs>
+<rect width="1280" height="560" fill="url(#bg)" rx="14"/>
+<text x="40" y="42" fill="#f8fafc" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="22" font-weight="700">Fused Cross-Vendor GPU 5G NR PHY Receiver (Zero CUDA): AMD Radeon RX 9070 XT (Vulkan)</text>
+<text x="40" y="66" fill="#94a3b8" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="13.5">100% GPU-Resident Pipeline: 3GPP TR 38.901 CDL-C MU-MIMO -> DMRS Wiener-LMMSE ChEst -> Soft MIMO -> Wideband Deinterleave -> LDPC BP</text>
+<rect x="28" y="84" width="606" height="446" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1.2"/>
+<text x="48" y="108" fill="#e2e8f0" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="14.5" font-weight="600">3GPP TR 38.901 CDL-C MU-MIMO Coded BLER (32x16 64-QAM, 8 UEs)</text>
+<rect x="650" y="84" width="602" height="446" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1.2"/>
+<text x="670" y="108" fill="#e2e8f0" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="14.5" font-weight="600">End-to-End &amp; Per-Stage RX 9070 XT GPU Speedup vs. CPU</text>
+<line x1="86" y1="118.0" x2="620" y2="118.0" stroke="#1e293b" stroke-width="1"/>
+<text x="76" y="122.0" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11.5">100%</text>
+<line x1="86" y1="204.0" x2="620" y2="204.0" stroke="#1e293b" stroke-width="1"/>
+<text x="76" y="208.0" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11.5">10%</text>
+<line x1="86" y1="290.0" x2="620" y2="290.0" stroke="#1e293b" stroke-width="1"/>
+<text x="76" y="294.0" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11.5">1%</text>
+<line x1="86" y1="376.0" x2="620" y2="376.0" stroke="#1e293b" stroke-width="1"/>
+<text x="76" y="380.0" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11.5">0.1%</text>
+<line x1="86" y1="462.0" x2="620" y2="462.0" stroke="#1e293b" stroke-width="1"/>
+<text x="76" y="466.0" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11.5">0.01%</text>
+<line x1="86.0" y1="118" x2="86.0" y2="462" stroke="#1e293b" stroke-width="1"/>
+<text x="86.0" y="482" text-anchor="middle" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11.5">14 dB</text>
+<line x1="192.8" y1="118" x2="192.8" y2="462" stroke="#1e293b" stroke-width="1"/>
+<text x="192.8" y="482" text-anchor="middle" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11.5">16 dB</text>
+<line x1="299.6" y1="118" x2="299.6" y2="462" stroke="#1e293b" stroke-width="1"/>
+<text x="299.6" y="482" text-anchor="middle" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11.5">18 dB</text>
+<line x1="406.4" y1="118" x2="406.4" y2="462" stroke="#1e293b" stroke-width="1"/>
+<text x="406.4" y="482" text-anchor="middle" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11.5">20 dB</text>
+<line x1="513.2" y1="118" x2="513.2" y2="462" stroke="#1e293b" stroke-width="1"/>
+<text x="513.2" y="482" text-anchor="middle" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11.5">22 dB</text>
+<line x1="620.0" y1="118" x2="620.0" y2="462" stroke="#1e293b" stroke-width="1"/>
+<text x="620.0" y="482" text-anchor="middle" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11.5">24 dB</text>
+<rect x="86" y="118" width="534" height="344" fill="none" stroke="#334155" stroke-width="1.2"/>
+<text x="353.0" y="506" text-anchor="middle" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="12.5" font-weight="600">SNR (dB) | 4,608 LDPC Codewords/SNR (Rate-1/2, N=384, 64 sc @ 30 kHz, DS=300 ns)</text>
+<text x="46" y="290.0" transform="rotate(-90 46 290.0)" text-anchor="middle" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="12.5" font-weight="600">Coded Block Error Rate (BLER)</text>
+<polyline fill="none" stroke="#f59e0b" stroke-width="2.0" stroke-dasharray="6,4" points="86.0,118.3 192.8,122.7 299.6,149.0 406.4,210.7 513.2,270.8 620.0,321.5"/>
+<circle cx="86.0" cy="118.3" r="3.6" fill="#f59e0b" stroke="#0f172a" stroke-width="1"/>
+<circle cx="192.8" cy="122.7" r="3.6" fill="#f59e0b" stroke="#0f172a" stroke-width="1"/>
+<circle cx="299.6" cy="149.0" r="3.6" fill="#f59e0b" stroke="#0f172a" stroke-width="1"/>
+<circle cx="406.4" cy="210.7" r="3.6" fill="#f59e0b" stroke="#0f172a" stroke-width="1"/>
+<circle cx="513.2" cy="270.8" r="3.6" fill="#f59e0b" stroke="#0f172a" stroke-width="1"/>
+<circle cx="620.0" cy="321.5" r="3.6" fill="#f59e0b" stroke="#0f172a" stroke-width="1"/>
+<polyline fill="none" stroke="#94a3b8" stroke-width="2.0" stroke-dasharray="4,4" points="86.0,118.2 192.8,123.1 299.6,153.4 406.4,229.3 513.2,308.5 620.0,379.9"/>
+<circle cx="86.0" cy="118.2" r="3.6" fill="#94a3b8" stroke="#0f172a" stroke-width="1"/>
+<circle cx="192.8" cy="123.1" r="3.6" fill="#94a3b8" stroke="#0f172a" stroke-width="1"/>
+<circle cx="299.6" cy="153.4" r="3.6" fill="#94a3b8" stroke="#0f172a" stroke-width="1"/>
+<circle cx="406.4" cy="229.3" r="3.6" fill="#94a3b8" stroke="#0f172a" stroke-width="1"/>
+<circle cx="513.2" cy="308.5" r="3.6" fill="#94a3b8" stroke="#0f172a" stroke-width="1"/>
+<circle cx="620.0" cy="379.9" r="3.6" fill="#94a3b8" stroke="#0f172a" stroke-width="1"/>
+<polyline fill="none" stroke="#14b8a6" stroke-width="2.6" points="86.0,119.1 192.8,128.1 299.6,168.0 406.4,245.0 513.2,300.3 620.0,350.1"/>
+<circle cx="86.0" cy="119.1" r="3.6" fill="#14b8a6" stroke="#0f172a" stroke-width="1"/>
+<circle cx="192.8" cy="128.1" r="3.6" fill="#14b8a6" stroke="#0f172a" stroke-width="1"/>
+<circle cx="299.6" cy="168.0" r="3.6" fill="#14b8a6" stroke="#0f172a" stroke-width="1"/>
+<circle cx="406.4" cy="245.0" r="3.6" fill="#14b8a6" stroke="#0f172a" stroke-width="1"/>
+<circle cx="513.2" cy="300.3" r="3.6" fill="#14b8a6" stroke="#0f172a" stroke-width="1"/>
+<circle cx="620.0" cy="350.1" r="3.6" fill="#14b8a6" stroke="#0f172a" stroke-width="1"/>
+<polyline fill="none" stroke="#a78bfa" stroke-width="2.6" points="86.0,119.5 192.8,132.7 299.6,181.8 406.4,270.4 513.2,350.1 620.0,410.2"/>
+<circle cx="86.0" cy="119.5" r="3.6" fill="#a78bfa" stroke="#0f172a" stroke-width="1"/>
+<circle cx="192.8" cy="132.7" r="3.6" fill="#a78bfa" stroke="#0f172a" stroke-width="1"/>
+<circle cx="299.6" cy="181.8" r="3.6" fill="#a78bfa" stroke="#0f172a" stroke-width="1"/>
+<circle cx="406.4" cy="270.4" r="3.6" fill="#a78bfa" stroke="#0f172a" stroke-width="1"/>
+<circle cx="513.2" cy="350.1" r="3.6" fill="#a78bfa" stroke="#0f172a" stroke-width="1"/>
+<circle cx="620.0" cy="410.2" r="3.6" fill="#a78bfa" stroke="#0f172a" stroke-width="1"/>
+<polyline fill="none" stroke="#38bdf8" stroke-width="2.0" stroke-dasharray="2,4" points="86.0,121.8 192.8,142.4 299.6,200.1 406.4,273.9 513.2,323.3 620.0,356.2"/>
+<circle cx="86.0" cy="121.8" r="3.6" fill="#38bdf8" stroke="#0f172a" stroke-width="1"/>
+<circle cx="192.8" cy="142.4" r="3.6" fill="#38bdf8" stroke="#0f172a" stroke-width="1"/>
+<circle cx="299.6" cy="200.1" r="3.6" fill="#38bdf8" stroke="#0f172a" stroke-width="1"/>
+<circle cx="406.4" cy="273.9" r="3.6" fill="#38bdf8" stroke="#0f172a" stroke-width="1"/>
+<circle cx="513.2" cy="323.3" r="3.6" fill="#38bdf8" stroke="#0f172a" stroke-width="1"/>
+<circle cx="620.0" cy="356.2" r="3.6" fill="#38bdf8" stroke="#0f172a" stroke-width="1"/>
+<rect x="98" y="328" width="246" height="122" rx="7" fill="#0b1120" fill-opacity="0.92" stroke="#334155" stroke-width="1"/>
+<line x1="110" y1="348" x2="136" y2="348" stroke="#f59e0b" stroke-width="2.4" stroke-dasharray="6,4"/>
+<circle cx="123" cy="348" r="3" fill="#f59e0b"/>
+<text x="144" y="352" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="11.5">GPU LS + Slot-VAMP</text>
+<line x1="110" y1="369" x2="136" y2="369" stroke="#94a3b8" stroke-width="2.4" stroke-dasharray="4,4"/>
+<circle cx="123" cy="369" r="3" fill="#94a3b8"/>
+<text x="144" y="373" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="11.5">GPU LMMSE + Slot-MMSE</text>
+<line x1="110" y1="390" x2="136" y2="390" stroke="#14b8a6" stroke-width="2.4"/>
+<circle cx="123" cy="390" r="3" fill="#14b8a6"/>
+<text x="144" y="394" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="11.5">GPU LMMSE + Slot-VAMP</text>
+<line x1="110" y1="411" x2="136" y2="411" stroke="#a78bfa" stroke-width="2.4"/>
+<circle cx="123" cy="411" r="3" fill="#a78bfa"/>
+<text x="144" y="415" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="11.5">GPU LMMSE + Cholesky-EP</text>
+<line x1="110" y1="432" x2="136" y2="432" stroke="#38bdf8" stroke-width="2.4" stroke-dasharray="2,4"/>
+<circle cx="123" cy="432" r="3" fill="#38bdf8"/>
+<text x="144" y="436" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="11.5">Perfect CSI + Slot-VAMP</text>
+<rect x="412" y="130" width="196" height="58" rx="7" fill="#132238" stroke="#14b8a6" stroke-width="1"/>
+<text x="422" y="148" fill="#5eead4" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" font-weight="700">DMRS Wiener-LMMSE Gain</text>
+<text x="422" y="165" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="11">+2.66 dB NMSE over LS-Linear</text>
+<text x="422" y="180" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="11">LMMSE+EP matches Perf-MMSE</text>
+<text x="674" y="136" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="12.5" font-weight="600">OFDM DMRS Wiener ChEst (32x16)</text>
+<text x="1224" y="136" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11">0.18 ms GPU vs 63.1 ms Rust</text>
+<rect x="674" y="144" width="464" height="18" rx="4" fill="#1e293b"/>
+<rect x="674" y="144" width="417.4" height="18" rx="4" fill="#38bdf8"/>
+<text x="1101.4" y="157" fill="#38bdf8" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">341.8x</text>
+<text x="674" y="192" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="12.5" font-weight="600">E2E 5G PHY (16x16 16-QAM, 6144 pkts)</text>
+<text x="1224" y="192" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11">13.1 ms GPU vs 3,062 ms Rust</text>
+<rect x="674" y="200" width="464" height="18" rx="4" fill="#1e293b"/>
+<rect x="674" y="200" width="286.6" height="18" rx="4" fill="#14b8a6"/>
+<text x="970.6" y="213" fill="#14b8a6" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">234.7x</text>
+<text x="674" y="248" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="12.5" font-weight="600">Slot-VAMP MIMO (32x16 64-QAM)</text>
+<text x="1224" y="248" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11">9.19 ms GPU vs 1,808 ms Rust</text>
+<rect x="674" y="256" width="464" height="18" rx="4" fill="#1e293b"/>
+<rect x="674" y="256" width="240.2" height="18" rx="4" fill="#2dd4bf"/>
+<text x="924.2" y="269" fill="#2dd4bf" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">196.7x</text>
+<text x="674" y="304" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="12.5" font-weight="600">Python/NumPy Wall Time (incl. PCIe)</text>
+<text x="1224" y="304" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11">9.95 ms GPU vs 1,766 ms NumPy</text>
+<rect x="674" y="312" width="464" height="18" rx="4" fill="#1e293b"/>
+<rect x="674" y="312" width="216.7" height="18" rx="4" fill="#a78bfa"/>
+<text x="900.7" y="325" fill="#a78bfa" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">177.5x</text>
+<text x="674" y="360" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="12.5" font-weight="600">E2E 5G PHY (32x16 64-QAM, 6144 pkts)</text>
+<text x="1224" y="360" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11">13.6 ms GPU vs 2,299 ms Rust</text>
+<rect x="674" y="368" width="464" height="18" rx="4" fill="#1e293b"/>
+<rect x="674" y="368" width="206.2" height="18" rx="4" fill="#34d399"/>
+<text x="890.2" y="381" fill="#34d399" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">168.9x</text>
+<text x="674" y="416" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="12.5" font-weight="600">GPU LDPC Min-Sum BP (N=384, 6144 pkts)</text>
+<text x="1224" y="416" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11">4.24 ms GPU vs 428 ms Rust</text>
+<rect x="674" y="424" width="464" height="18" rx="4" fill="#1e293b"/>
+<rect x="674" y="424" width="123.3" height="18" rx="4" fill="#f59e0b"/>
+<text x="807.3" y="437" fill="#f59e0b" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">101.0x</text>
+<rect x="674" y="476" width="554" height="38" rx="7" fill="#0b1120" stroke="#334155" stroke-width="1"/>
+<text x="686" y="492" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" font-weight="600">Throughput (32x16 64-QAM, 6,144 pkts): 256 Mbps (LMMSE+MMSE) | 173 Mbps (LMMSE+VAMP)</text>
+<text x="686" y="507" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11">Drop-in pip install package for NumPy, NVIDIA Sionna, and GNU Radio (Vulkan / Metal / DX12)</text>
+</svg>

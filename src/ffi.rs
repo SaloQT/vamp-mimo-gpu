@@ -9,7 +9,8 @@ use std::ffi::c_char;
 use std::slice;
 
 use crate::constellation::Constellation;
-use crate::gpu::{GpuMimoEngine, SolverBackend};
+use crate::gpu::{GpuMimoEngine, PhyDetectorKind, PhySlotConfig, SolverBackend};
+use crate::ldpc::LdpcGraphCsr;
 
 /// Opaque handle holding the compiled GPU pipelines and device queue.
 pub struct VampMimoHandle {
@@ -35,6 +36,53 @@ fn backend_from_id(id: u32) -> Option<SolverBackend> {
         3 => Some(SolverBackend::Ep),
         _ => None,
     }
+}
+
+fn phy_detector_from_id(id: u32) -> Option<PhyDetectorKind> {
+    match id {
+        0 => Some(PhyDetectorKind::SlotMmse),
+        1 => Some(PhyDetectorKind::SlotVamp),
+        2 => Some(PhyDetectorKind::Ep),
+        _ => None,
+    }
+}
+
+fn validate_ldpc_graph(
+    n: usize,
+    m: usize,
+    num_edges: usize,
+    check_ptr: &[u32],
+    edge_var: &[u32],
+    var_ptr: &[u32],
+    var_edges: &[u32],
+) -> Option<LdpcGraphCsr> {
+    if n == 0 || m == 0 || num_edges == 0 {
+        return None;
+    }
+    if check_ptr.len() != m + 1
+        || edge_var.len() != num_edges
+        || var_ptr.len() != n + 1
+        || var_edges.len() != num_edges
+    {
+        return None;
+    }
+    if check_ptr[m] as usize != num_edges || var_ptr[n] as usize != num_edges {
+        return None;
+    }
+    if edge_var.iter().any(|&v| (v as usize) >= n)
+        || var_edges.iter().any(|&e| (e as usize) >= num_edges)
+    {
+        return None;
+    }
+    Some(LdpcGraphCsr {
+        n,
+        m,
+        num_edges,
+        check_ptr: check_ptr.to_vec(),
+        edge_var: edge_var.to_vec(),
+        var_ptr: var_ptr.to_vec(),
+        var_edges: var_edges.to_vec(),
+    })
 }
 
 /// Initialize the GPU MIMO engine. Returns NULL if no compatible GPU is found.
@@ -184,6 +232,372 @@ pub unsafe extern "C" fn vamp_mimo_detect_batch(
                 unsafe {
                     *out_compute_ms = ms;
                 }
+            }
+            0
+        }
+        Err(_) => -3,
+    }
+}
+
+/// Run batched GPU Normalized Min-Sum LDPC Belief-Propagation decoding.
+///
+/// Automatically routes to the All-LDS zero-VRAM-traffic kernel (`N <= 1024, E <= 4608`)
+/// or the arbitrary-length global scratch kernel (`N > 1024`, e.g. full 5G NR BG1/BG2).
+///
+/// Returns 0 on success, -1 invalid pointer/args, -3 GPU error.
+///
+/// # Safety
+/// `handle` must be a valid pointer from `vamp_mimo_create`, and each input/output
+/// buffer pointer must be valid for the exact element count determined by the graph
+/// and `num_codewords`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vamp_mimo_decode_ldpc_batch(
+    handle: *const VampMimoHandle,
+    check_ptr: *const u32,
+    edge_var: *const u32,
+    var_ptr: *const u32,
+    var_edges: *const u32,
+    n: u32,
+    m: u32,
+    num_edges: u32,
+    in_llrs: *const f32,
+    num_codewords: u32,
+    max_iters: u32,
+    norm_factor: f32,
+    out_bits: *mut u8,
+    out_converged: *mut u8,
+    out_compute_ms: *mut f64,
+) -> i32 {
+    if handle.is_null()
+        || check_ptr.is_null()
+        || edge_var.is_null()
+        || var_ptr.is_null()
+        || var_edges.is_null()
+        || in_llrs.is_null()
+        || out_bits.is_null()
+    {
+        return -1;
+    }
+    let n_u = n as usize;
+    let m_u = m as usize;
+    let e_u = num_edges as usize;
+    let ncw = num_codewords as usize;
+    if n_u == 0 || m_u == 0 || e_u == 0 || ncw == 0 {
+        return -1;
+    }
+    let total_bits = ncw.saturating_mul(n_u);
+
+    // SAFETY: Caller guarantees buffer sizes match `(n, m, num_edges, num_codewords)`.
+    let (h, cp, ev, vp, ve, llrs, bits_out) = unsafe {
+        (
+            &*handle,
+            slice::from_raw_parts(check_ptr, m_u + 1),
+            slice::from_raw_parts(edge_var, e_u),
+            slice::from_raw_parts(var_ptr, n_u + 1),
+            slice::from_raw_parts(var_edges, e_u),
+            slice::from_raw_parts(in_llrs, total_bits),
+            slice::from_raw_parts_mut(out_bits, total_bits),
+        )
+    };
+    let Some(graph) = validate_ldpc_graph(n_u, m_u, e_u, cp, ev, vp, ve) else {
+        return -1;
+    };
+
+    match h
+        .engine
+        .decode_ldpc_batch(&graph, llrs, ncw, max_iters, norm_factor, false)
+    {
+        Ok(res) => {
+            bits_out.copy_from_slice(&res.bits);
+            if !out_converged.is_null() {
+                // SAFETY: Caller guarantees `out_converged` has `num_codewords` bytes.
+                let conv_out = unsafe { slice::from_raw_parts_mut(out_converged, ncw) };
+                for (dst, &ok) in conv_out.iter_mut().zip(res.converged.iter()) {
+                    *dst = u8::from(ok);
+                }
+            }
+            if !out_compute_ms.is_null() {
+                // SAFETY: Non-null caller pointer.
+                unsafe {
+                    *out_compute_ms = res.compute_time.as_secs_f64() * 1e3;
+                }
+            }
+            0
+        }
+        Err(_) => -3,
+    }
+}
+
+/// Run batched GPU OFDM DMRS pilot-aided channel estimation (LS + Wiener/LMMSE or Linear interpolation).
+///
+/// All complex buffers use interleaved `[re, im]` `f32` layout (binary-compatible with `np.complex64`).
+/// `out_h_est_c` and `out_a_est_real` may individually be NULL if not needed.
+///
+/// Returns 0 on success, -1 invalid pointer/args, -3 GPU error.
+///
+/// # Safety
+/// `handle` must be a valid pointer from `vamp_mimo_create`, and each non-null buffer
+/// pointer must match the exact dimensions provided.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vamp_mimo_estimate_channel_ofdm(
+    handle: *const VampMimoHandle,
+    y_pilots: *const f32,
+    pilot_mat: *const f32,
+    w_freq: *const f32,
+    m_rx: u32,
+    n_tx: u32,
+    l_pilots: u32,
+    n_pilots: u32,
+    n_sc: u32,
+    num_slots: u32,
+    inv_pilot_energy: f32,
+    real_scale: f32,
+    out_h_est_c: *mut f32,
+    out_a_est_real: *mut f32,
+    out_compute_ms: *mut f64,
+) -> i32 {
+    if handle.is_null() || y_pilots.is_null() || pilot_mat.is_null() || w_freq.is_null() {
+        return -1;
+    }
+    let mr = m_rx as usize;
+    let nt = n_tx as usize;
+    let lp = l_pilots as usize;
+    let np_cnt = n_pilots as usize;
+    let nsc = n_sc as usize;
+    let nsl = num_slots as usize;
+    if mr == 0 || nt == 0 || lp == 0 || np_cnt == 0 || nsc == 0 || nsl == 0 {
+        return -1;
+    }
+    let yp_len = nsl * np_cnt * mr * lp * 2;
+    let p_len = nt * lp * 2;
+    let w_len = nsc * np_cnt * 2;
+    let h_len = nsl * nsc * mr * nt * 2;
+    let a_len = nsl * nsc * (2 * mr) * (2 * nt);
+
+    // SAFETY: Caller guarantees buffer sizes match the dimensions above.
+    let (h, yp, pm, wf) = unsafe {
+        (
+            &*handle,
+            slice::from_raw_parts(y_pilots, yp_len),
+            slice::from_raw_parts(pilot_mat, p_len),
+            slice::from_raw_parts(w_freq, w_len),
+        )
+    };
+
+    match h.engine.estimate_ofdm_channel_batch(
+        yp,
+        pm,
+        wf,
+        mr,
+        nt,
+        lp,
+        np_cnt,
+        nsc,
+        nsl,
+        inv_pilot_energy,
+        real_scale,
+        false,
+    ) {
+        Ok(res) => {
+            if !out_h_est_c.is_null() {
+                // SAFETY: Caller guarantees `out_h_est_c` holds `h_len` floats.
+                let dst = unsafe { slice::from_raw_parts_mut(out_h_est_c, h_len) };
+                dst.copy_from_slice(&res.h_est_c);
+            }
+            if !out_a_est_real.is_null() {
+                // SAFETY: Caller guarantees `out_a_est_real` holds `a_len` floats.
+                let dst = unsafe { slice::from_raw_parts_mut(out_a_est_real, a_len) };
+                dst.copy_from_slice(&res.a_est_real);
+            }
+            if !out_compute_ms.is_null() {
+                // SAFETY: Non-null caller pointer.
+                unsafe {
+                    *out_compute_ms = res.compute_time.as_secs_f64() * 1e3;
+                }
+            }
+            0
+        }
+        Err(_) => -3,
+    }
+}
+
+/// Fused end-to-end GPU-resident 5G OFDM PHY receiver:
+///   DMRS LS + Wiener/LMMSE ChEst -> Soft-Output MIMO (Slot-MMSE / Slot-VAMP / Cholesky-EP) ->
+///   Wideband Frequency Deinterleave -> Normalized Min-Sum LDPC BP Decoding.
+///
+/// Zero host/CPU round-trips between stages!
+/// `override_a_real`, `out_converged`, `out_h_est_c`, `out_cw_llrs`, and `out_stage_ms` (`[3] f64`:
+/// `[chest_ms, mimo_ms, ldpc_ms]`) may individually be NULL.
+///
+/// Returns 0 on success, -1 invalid pointer/args, -2 invalid enum id, -3 GPU error.
+///
+/// # Safety
+/// `handle` must be a valid pointer from `vamp_mimo_create`, and each non-null buffer
+/// pointer must match the exact dimensions provided.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vamp_mimo_phy_slot_rx(
+    handle: *const VampMimoHandle,
+    y_pilots: *const f32,
+    pilot_mat: *const f32,
+    w_freq: *const f32,
+    y_data_real: *const f32,
+    override_a_real: *const f32,
+    check_ptr: *const u32,
+    edge_var: *const u32,
+    var_ptr: *const u32,
+    var_edges: *const u32,
+    n_code: u32,
+    m_checks: u32,
+    num_edges: u32,
+    m_rx: u32,
+    n_tx: u32,
+    l_pilots: u32,
+    n_pilots: u32,
+    n_sc: u32,
+    syms_per_slot: u32,
+    num_slots: u32,
+    sc_per_cw: u32,
+    inv_pilot_energy: f32,
+    real_scale: f32,
+    sigma_w2: f32,
+    constellation_id: u32,
+    phy_detector_id: u32,
+    ldpc_iters: u32,
+    ldpc_norm: f32,
+    out_decoded_bits: *mut u8,
+    out_converged: *mut u8,
+    out_h_est_c: *mut f32,
+    out_cw_llrs: *mut f32,
+    out_stage_ms: *mut f64,
+) -> i32 {
+    if handle.is_null()
+        || y_pilots.is_null()
+        || pilot_mat.is_null()
+        || w_freq.is_null()
+        || y_data_real.is_null()
+        || check_ptr.is_null()
+        || edge_var.is_null()
+        || var_ptr.is_null()
+        || var_edges.is_null()
+        || out_decoded_bits.is_null()
+    {
+        return -1;
+    }
+    let Some(constellation) = constellation_from_id(constellation_id) else {
+        return -2;
+    };
+    let Some(detector) = phy_detector_from_id(phy_detector_id) else {
+        return -2;
+    };
+
+    let mr = m_rx as usize;
+    let nt = n_tx as usize;
+    let lp = l_pilots as usize;
+    let np_cnt = n_pilots as usize;
+    let nsc = n_sc as usize;
+    let sps = syms_per_slot as usize;
+    let nsl = num_slots as usize;
+    let spcw = sc_per_cw as usize;
+    let nc = n_code as usize;
+    let mc = m_checks as usize;
+    let ne = num_edges as usize;
+    if mr == 0 || nt == 0 || lp == 0 || np_cnt == 0 || nsc == 0 || sps == 0 || nsl == 0 || spcw == 0
+    {
+        return -1;
+    }
+    let num_ch = nsl * nsc;
+    let num_sym = num_ch * sps;
+    let m_real = 2 * mr;
+    let n_real = 2 * nt;
+    let total_bits = num_sym * n_real * constellation.bits_per_real();
+    if nc == 0 || !total_bits.is_multiple_of(nc) {
+        return -1;
+    }
+    let num_cw = total_bits / nc;
+
+    let yp_len = nsl * np_cnt * mr * lp * 2;
+    let p_len = nt * lp * 2;
+    let w_len = nsc * np_cnt * 2;
+    let y_data_len = num_sym * m_real;
+    let a_len = num_ch * m_real * n_real;
+    let h_len = num_ch * mr * nt * 2;
+
+    // SAFETY: Caller guarantees buffer sizes match the dimensions above.
+    let (h, yp, pm, wf, yd, cp, ev, vp, ve, bits_out) = unsafe {
+        (
+            &*handle,
+            slice::from_raw_parts(y_pilots, yp_len),
+            slice::from_raw_parts(pilot_mat, p_len),
+            slice::from_raw_parts(w_freq, w_len),
+            slice::from_raw_parts(y_data_real, y_data_len),
+            slice::from_raw_parts(check_ptr, mc + 1),
+            slice::from_raw_parts(edge_var, ne),
+            slice::from_raw_parts(var_ptr, nc + 1),
+            slice::from_raw_parts(var_edges, ne),
+            slice::from_raw_parts_mut(out_decoded_bits, total_bits),
+        )
+    };
+    let Some(graph) = validate_ldpc_graph(nc, mc, ne, cp, ev, vp, ve) else {
+        return -1;
+    };
+    let override_a = if override_a_real.is_null() {
+        None
+    } else {
+        // SAFETY: Non-null caller pointer of length `a_len`.
+        Some(unsafe { slice::from_raw_parts(override_a_real, a_len) })
+    };
+
+    let cfg = PhySlotConfig {
+        m_rx: mr,
+        n_tx: nt,
+        l_pilots: lp,
+        n_pilots: np_cnt,
+        n_sc: nsc,
+        syms_per_slot: sps,
+        num_slots: nsl,
+        sc_per_cw: spcw,
+        inv_pilot_energy,
+        real_scale,
+        sigma_w2,
+        constellation,
+        detector,
+        ldpc_iters,
+        ldpc_norm,
+        warmup: false,
+    };
+
+    match h
+        .engine
+        .run_phy_slot_rx(yp, pm, wf, yd, &graph, &cfg, override_a)
+    {
+        Ok(res) => {
+            bits_out.copy_from_slice(&res.decoded_bits);
+            if !out_converged.is_null() {
+                // SAFETY: Caller guarantees `out_converged` has `num_cw` bytes.
+                let dst = unsafe { slice::from_raw_parts_mut(out_converged, num_cw) };
+                for (d, &ok) in dst.iter_mut().zip(res.converged.iter()) {
+                    *d = u8::from(ok);
+                }
+            }
+            if !out_h_est_c.is_null() {
+                // SAFETY: Caller guarantees `out_h_est_c` has `h_len` floats.
+                let dst = unsafe { slice::from_raw_parts_mut(out_h_est_c, h_len) };
+                dst.copy_from_slice(&res.h_est_c);
+            }
+            if !out_cw_llrs.is_null() {
+                // SAFETY: Caller guarantees `out_cw_llrs` has `total_bits` floats.
+                let dst = unsafe { slice::from_raw_parts_mut(out_cw_llrs, total_bits) };
+                dst.copy_from_slice(&res.cw_llrs);
+            }
+            if !out_stage_ms.is_null() {
+                // SAFETY: Caller guarantees `out_stage_ms` has 3 doubles.
+                let dst = unsafe { slice::from_raw_parts_mut(out_stage_ms, 3) };
+                dst[0] = res.chest_time.as_secs_f64() * 1e3;
+                dst[1] = res.mimo_time.as_secs_f64() * 1e3;
+                dst[2] = res.ldpc_time.as_secs_f64() * 1e3;
             }
             0
         }
