@@ -1,0 +1,6 @@
+/target
+/.claude
+/CLAUDE.md
+/python/__pycache__
+*.pyc
+.DS_Store

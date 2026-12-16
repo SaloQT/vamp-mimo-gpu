@@ -1,0 +1,25 @@
+[package]
+name = "vamp-mimo-gpu"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "vamp_mimo_gpu"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "vamp-mimo"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive"] }
+pollster = "1.0.3"
+wgpu = "31.0.1"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

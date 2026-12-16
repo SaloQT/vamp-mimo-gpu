@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="420" viewBox="0 0 980 420" font-family="Segoe UI, -apple-system, Helvetica, Arial, sans-serif">
+  <rect width="980" height="420" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
+  <text x="490.0" y="27" text-anchor="middle" font-size="16" font-weight="700" fill="#0f172a">End-to-End 3GPP CDL Coded LDPC BLER on AMD Radeon RX 9070 XT (Vulkan)</text>
+  <text x="271.0" y="54" text-anchor="middle" font-size="14" font-weight="700" fill="#0f172a">64x32 16-QAM (3GPP CDL, 12 clusters)</text>
+<text x="271.0" y="73" text-anchor="middle" font-size="11.5" fill="#475569">Rate-1/2 LDPC (N=512, K=256), 256 pkts/SNR</text>
+<rect x="76" y="92" width="390" height="250" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+<line x1="76" y1="92.0" x2="466" y2="92.0" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="4,4"/>
+<text x="68" y="96.0" text-anchor="end" font-size="11" fill="#475569">100%</text>
+<line x1="76" y1="141.4" x2="466" y2="141.4" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="4,4"/>
+<text x="68" y="145.4" text-anchor="end" font-size="11" fill="#475569">50%</text>
+<line x1="76" y1="206.7" x2="466" y2="206.7" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="4,4"/>
+<text x="68" y="210.7" text-anchor="end" font-size="11" fill="#475569">20%</text>
+<line x1="76" y1="256.2" x2="466" y2="256.2" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="6,3"/>
+<text x="68" y="260.2" text-anchor="end" font-size="11" fill="#475569">10%</text>
+<line x1="76" y1="305.6" x2="466" y2="305.6" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="4,4"/>
+<text x="68" y="309.6" text-anchor="end" font-size="11" fill="#475569">5%</text>
+<line x1="76.0" y1="92" x2="76.0" y2="342" stroke="#f1f5f9" stroke-width="1"/>
+<text x="76.0" y="360" text-anchor="middle" font-size="11" fill="#475569">10</text>
+<line x1="154.0" y1="92" x2="154.0" y2="342" stroke="#f1f5f9" stroke-width="1"/>
+<text x="154.0" y="360" text-anchor="middle" font-size="11" fill="#475569">12</text>
+<line x1="232.0" y1="92" x2="232.0" y2="342" stroke="#f1f5f9" stroke-width="1"/>
+<text x="232.0" y="360" text-anchor="middle" font-size="11" fill="#475569">14</text>
+<line x1="310.0" y1="92" x2="310.0" y2="342" stroke="#f1f5f9" stroke-width="1"/>
+<text x="310.0" y="360" text-anchor="middle" font-size="11" fill="#475569">16</text>
+<line x1="388.0" y1="92" x2="388.0" y2="342" stroke="#f1f5f9" stroke-width="1"/>
+<text x="388.0" y="360" text-anchor="middle" font-size="11" fill="#475569">18</text>
+<line x1="466.0" y1="92" x2="466.0" y2="342" stroke="#f1f5f9" stroke-width="1"/>
+<text x="466.0" y="360" text-anchor="middle" font-size="11" fill="#475569">20</text>
+<text x="271.0" y="380" text-anchor="middle" font-size="12" font-weight="600" fill="#334155">SNR (dB)</text>
+<text x="30" y="217.0" text-anchor="middle" font-size="12" font-weight="600" fill="#334155" transform="rotate(-90 30 217.0)">Coded Packet Loss (BLER)</text>
+<polyline fill="none" stroke="#dc2626" stroke-width="2.6" stroke-dasharray="6,4" points="76.0,101.2 154.0,127.8 232.0,170.6 271.0,196.6 310.0,224.4 349.0,228.0 388.0,255.0 427.0,310.1 466.0,277.4"/>
+<circle cx="76.0" cy="101.2" r="3.6" fill="#dc2626" stroke="#ffffff" stroke-width="1"/>
+<circle cx="154.0" cy="127.8" r="3.6" fill="#dc2626" stroke="#ffffff" stroke-width="1"/>
+<circle cx="232.0" cy="170.6" r="3.6" fill="#dc2626" stroke="#ffffff" stroke-width="1"/>
+<circle cx="271.0" cy="196.6" r="3.6" fill="#dc2626" stroke="#ffffff" stroke-width="1"/>
+<circle cx="310.0" cy="224.4" r="3.6" fill="#dc2626" stroke="#ffffff" stroke-width="1"/>
+<circle cx="349.0" cy="228.0" r="3.6" fill="#dc2626" stroke="#ffffff" stroke-width="1"/>
+<circle cx="388.0" cy="255.0" r="3.6" fill="#dc2626" stroke="#ffffff" stroke-width="1"/>
+<circle cx="427.0" cy="310.1" r="3.6" fill="#dc2626" stroke="#ffffff" stroke-width="1"/>
+<circle cx="466.0" cy="277.4" r="3.6" fill="#dc2626" stroke="#ffffff" stroke-width="1"/>
+<polyline fill="none" stroke="#059669" stroke-width="2.6"  points="76.0,116.7 154.0,174.9 232.0,249.8 271.0,255.0 310.0,277.4 349.0,299.2 388.0,281.3 427.0,310.1 466.0,294.3"/>
+<circle cx="76.0" cy="116.7" r="3.6" fill="#059669" stroke="#ffffff" stroke-width="1"/>
+<circle cx="154.0" cy="174.9" r="3.6" fill="#059669" stroke="#ffffff" stroke-width="1"/>
+<circle cx="232.0" cy="249.8" r="3.6" fill="#059669" stroke="#ffffff" stroke-width="1"/>
+<circle cx="271.0" cy="255.0" r="3.6" fill="#059669" stroke="#ffffff" stroke-width="1"/>
+<circle cx="310.0" cy="277.4" r="3.6" fill="#059669" stroke="#ffffff" stroke-width="1"/>
+<circle cx="349.0" cy="299.2" r="3.6" fill="#059669" stroke="#ffffff" stroke-width="1"/>
+<circle cx="388.0" cy="281.3" r="3.6" fill="#059669" stroke="#ffffff" stroke-width="1"/>
+<circle cx="427.0" cy="310.1" r="3.6" fill="#059669" stroke="#ffffff" stroke-width="1"/>
+<circle cx="466.0" cy="294.3" r="3.6" fill="#059669" stroke="#ffffff" stroke-width="1"/>
+<line x1="271.0" y1="256.2" x2="388.0" y2="256.2" stroke="#0f172a" stroke-width="2"/>
+<circle cx="271.0" cy="256.2" r="3" fill="#0f172a"/><circle cx="388.0" cy="256.2" r="3" fill="#0f172a"/>
+<rect x="257.5" y="264.2" width="144" height="20" rx="4" fill="#ecfdf5" stroke="#10b981" stroke-width="1"/>
+<text x="329.5" y="278.2" text-anchor="middle" font-size="10.5" font-weight="700" fill="#065f46">~3.0 dB gain @ 10% BLER</text>
+  <text x="755.0" y="54" text-anchor="middle" font-size="14" font-weight="700" fill="#0f172a">64x32 256-QAM (3GPP CDL, 16 clusters)</text>
+<text x="755.0" y="73" text-anchor="middle" font-size="11.5" fill="#475569">Rate-1/2 LDPC (N=1024, K=512), 256 pkts/SNR</text>
+<rect x="560" y="92" width="390" height="250" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+<line x1="560" y1="92.0" x2="950" y2="92.0" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="4,4"/>
+<text x="552" y="96.0" text-anchor="end" font-size="11" fill="#475569">100%</text>
+<line x1="560" y1="141.4" x2="950" y2="141.4" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="4,4"/>
+<text x="552" y="145.4" text-anchor="end" font-size="11" fill="#475569">50%</text>
+<line x1="560" y1="206.7" x2="950" y2="206.7" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="4,4"/>
+<text x="552" y="210.7" text-anchor="end" font-size="11" fill="#475569">20%</text>
+<line x1="560" y1="256.2" x2="950" y2="256.2" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="6,3"/>
+<text x="552" y="260.2" text-anchor="end" font-size="11" fill="#475569">10%</text>
+<line x1="560" y1="305.6" x2="950" y2="305.6" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="4,4"/>
+<text x="552" y="309.6" text-anchor="end" font-size="11" fill="#475569">5%</text>
+<line x1="560.0" y1="92" x2="560.0" y2="342" stroke="#f1f5f9" stroke-width="1"/>
+<text x="560.0" y="360" text-anchor="middle" font-size="11" fill="#475569">20</text>
+<line x1="638.0" y1="92" x2="638.0" y2="342" stroke="#f1f5f9" stroke-width="1"/>
+<text x="638.0" y="360" text-anchor="middle" font-size="11" fill="#475569">22</text>
+<line x1="716.0" y1="92" x2="716.0" y2="342" stroke="#f1f5f9" stroke-width="1"/>
+<text x="716.0" y="360" text-anchor="middle" font-size="11" fill="#475569">24</text>
+<line x1="794.0" y1="92" x2="794.0" y2="342" stroke="#f1f5f9" stroke-width="1"/>
+<text x="794.0" y="360" text-anchor="middle" font-size="11" fill="#475569">26</text>
+<line x1="872.0" y1="92" x2="872.0" y2="342" stroke="#f1f5f9" stroke-width="1"/>
+<text x="872.0" y="360" text-anchor="middle" font-size="11" fill="#475569">28</text>
+<line x1="950.0" y1="92" x2="950.0" y2="342" stroke="#f1f5f9" stroke-width="1"/>
+<text x="950.0" y="360" text-anchor="middle" font-size="11" fill="#475569">30</text>
+<text x="755.0" y="380" text-anchor="middle" font-size="12" font-weight="600" fill="#334155">SNR (dB)</text>
+<text x="514" y="217.0" text-anchor="middle" font-size="12" font-weight="600" fill="#334155" transform="rotate(-90 514 217.0)">Coded Packet Loss (BLER)</text>
+<polyline fill="none" stroke="#dc2626" stroke-width="2.6" stroke-dasharray="6,4" points="560.0,99.9 638.0,120.8 716.0,144.3 794.0,183.4 833.0,197.8 872.0,217.5 950.0,212.8"/>
+<circle cx="560.0" cy="99.9" r="3.6" fill="#dc2626" stroke="#ffffff" stroke-width="1"/>
+<circle cx="638.0" cy="120.8" r="3.6" fill="#dc2626" stroke="#ffffff" stroke-width="1"/>
+<circle cx="716.0" cy="144.3" r="3.6" fill="#dc2626" stroke="#ffffff" stroke-width="1"/>
+<circle cx="794.0" cy="183.4" r="3.6" fill="#dc2626" stroke="#ffffff" stroke-width="1"/>
+<circle cx="833.0" cy="197.8" r="3.6" fill="#dc2626" stroke="#ffffff" stroke-width="1"/>
+<circle cx="872.0" cy="217.5" r="3.6" fill="#dc2626" stroke="#ffffff" stroke-width="1"/>
+<circle cx="950.0" cy="212.8" r="3.6" fill="#dc2626" stroke="#ffffff" stroke-width="1"/>
+<polyline fill="none" stroke="#059669" stroke-width="2.6"  points="560.0,105.1 638.0,147.2 716.0,183.4 794.0,220.8 833.0,257.8 872.0,252.3 950.0,238.1"/>
+<circle cx="560.0" cy="105.1" r="3.6" fill="#059669" stroke="#ffffff" stroke-width="1"/>
+<circle cx="638.0" cy="147.2" r="3.6" fill="#059669" stroke="#ffffff" stroke-width="1"/>
+<circle cx="716.0" cy="183.4" r="3.6" fill="#059669" stroke="#ffffff" stroke-width="1"/>
+<circle cx="794.0" cy="220.8" r="3.6" fill="#059669" stroke="#ffffff" stroke-width="1"/>
+<circle cx="833.0" cy="257.8" r="3.6" fill="#059669" stroke="#ffffff" stroke-width="1"/>
+<circle cx="872.0" cy="252.3" r="3.6" fill="#059669" stroke="#ffffff" stroke-width="1"/>
+<circle cx="950.0" cy="238.1" r="3.6" fill="#059669" stroke="#ffffff" stroke-width="1"/>
+<line x1="833.0" y1="256.2" x2="950.0" y2="256.2" stroke="#0f172a" stroke-width="2"/>
+<circle cx="833.0" cy="256.2" r="3" fill="#0f172a"/><circle cx="950.0" cy="256.2" r="3" fill="#0f172a"/>
+<rect x="819.5" y="264.2" width="144" height="20" rx="4" fill="#ecfdf5" stroke="#10b981" stroke-width="1"/>
+<text x="891.5" y="278.2" text-anchor="middle" font-size="10.5" font-weight="700" fill="#065f46">>3.0 dB gain @ 10% BLER</text>
+  <!-- Legend -->
+  <g transform="translate(275, 392)">
+    <line x1="0" y1="0" x2="26" y2="0" stroke="#dc2626" stroke-width="2.6" stroke-dasharray="6,4"/>
+    <circle cx="13" cy="0" r="3.5" fill="#dc2626"/>
+    <text x="34" y="4" font-size="12" fill="#334155">GPU Linear MMSE + Soft LLRs</text>
+    <line x1="230" y1="0" x2="256" y2="0" stroke="#059669" stroke-width="2.6"/>
+    <circle cx="243" cy="0" r="3.5" fill="#059669"/>
+    <text x="264" y="4" font-size="12" font-weight="600" fill="#0f172a">GPU VAMP + Local-ML + Soft LLRs</text>
+  </g>
+</svg>
