@@ -9,6 +9,7 @@ pub mod ffi;
 pub mod gpu;
 pub mod ldpc;
 pub mod nr_ldpc;
+pub mod nr_ldpc_jit;
 mod nr_ldpc_tables;
 
 use std::f64::consts::FRAC_1_SQRT_2;
@@ -174,10 +175,13 @@ pub fn run(cli: Cli) -> Result<()> {
             println!("Backend     : {}", engine.info.backend);
             println!("Device Type : {}", engine.info.device_type);
             println!(
-                "Limits      : max_storage={} MB, max_workgroup_shared={} KB, shader_f16={}",
+                "Limits      : max_storage={} MB, max_workgroup_shared={} KB, max_wg_x={}, shader_f16={}, subgroups={}, timestamps={}",
                 engine.info.max_storage_binding_mb,
                 engine.info.max_workgroup_storage_kb,
-                engine.info.has_shader_f16
+                engine.info.max_workgroup_size_x,
+                engine.info.has_shader_f16,
+                engine.info.has_subgroups,
+                engine.info.has_timestamp_query
             );
             Ok(())
         }
@@ -1929,35 +1933,41 @@ fn run_nr_ldpc_bench(scale: usize, max_iters: u32, norm_factor: f32) -> Result<(
     let engine = GpuMimoEngine::new()?;
     let scale = scale.max(1);
     println!(
-        "===================================================================================================================="
+        "========================================================================================================================================="
     );
     println!(
-        "NATIVE 3GPP TS 38.212 5G NR LAYERED QC-LDPC BENCHMARK | {} ({}, shader_f16={})",
-        engine.info.name, engine.info.backend, engine.info.has_shader_f16
+        "NATIVE 3GPP TS 38.212 5G NR LAYERED QC-LDPC BENCHMARK | {} ({}, f16={}, sg={}, ts={})",
+        engine.info.name,
+        engine.info.backend,
+        engine.info.has_shader_f16,
+        engine.info.has_subgroups,
+        engine.info.has_timestamp_query
     );
     println!(
         "Layered Normalized Min-Sum: max_iters={max_iters}, alpha={norm_factor:.2}, scale={scale}x"
     );
     println!(
-        "===================================================================================================================="
+        "========================================================================================================================================="
     );
     println!(
-        "{:<28} {:>4} {:>6} {:>6} | {:>10} {:>9} {:>6} | {:>10} {:>9} {:>6} | {:>11}",
+        "{:<28} {:>4} {:>6} {:>5} | {:>9} {:>8} {:>8} {:>6} | {:>9} {:>8} {:>8} {:>6} | {:>9}",
         "5G NR Code (TS 38.212)",
         "Z",
         "Pkts",
-        "Eb/N0",
-        "f32 GPU",
-        "f32 Info",
+        "EbN0",
+        "f32 Kern",
+        "Info",
+        "Coded",
         "BLER",
-        "i8 GPU",
-        "i8 Info",
+        "i8 Kern",
+        "Info",
+        "Coded",
         "BLER",
-        "i8 Wall"
+        "i8 WallC"
     );
     println!(
-        "{:-<28}-{:->4}-{:->6}-{:->6}-+-{:-<10}-{:->9}-{:->6}-+-{:-<10}-{:->9}-{:->6}-+-{:->11}",
-        "", "", "", "", "", "", "", "", "", "", ""
+        "{:-<28}-{:->4}-{:->6}-{:->5}-+-{:-<9}-{:->8}-{:->8}-{:->6}-+-{:-<9}-{:->8}-{:->8}-{:->6}-+-{:->9}",
+        "", "", "", "", "", "", "", "", "", "", "", "", ""
     );
 
     let cases = [
@@ -1971,6 +1981,7 @@ fn run_nr_ldpc_bench(scale: usize, max_iters: u32, norm_factor: f32) -> Result<(
         ("BG2 K=640,  N=1280, R=1/2", 640, 1280, 4096, 2.5),
         ("BG1 K=1920, N=2560, R=3/4", 1920, 2560, 4096, 3.8),
         ("BG1 K=4096, N=8192, R=1/2", 4096, 8192, 2048, 2.0),
+        ("BG1 K=8448, N=25344,R=1/3", 8448, 25344, 1024, 1.5),
         ("BG1 K=8448, N=16896,R=1/2", 8448, 16896, 1024, 2.0),
         ("BG1 K=8448, N=9504, R=8/9", 8448, 9504, 2048, 5.2),
     ];
@@ -2035,14 +2046,19 @@ fn run_nr_ldpc_bench(scale: usize, max_iters: u32, norm_factor: f32) -> Result<(
 
         let bler_f32 = eval_bler(&res_f32.bits);
         let bler_i8 = eval_bler(&res_i8.bits);
-        let f32_ms = res_f32.compute_time.as_secs_f64() * 1e3;
-        let i8_ms = res_i8.compute_time.as_secs_f64() * 1e3;
+        let f32_t = res_f32.gpu_kernel_time.unwrap_or(res_f32.compute_time);
+        let i8_t = res_i8.gpu_kernel_time.unwrap_or(res_i8.compute_time);
+        let f32_ms = f32_t.as_secs_f64() * 1e3;
+        let i8_ms = i8_t.as_secs_f64() * 1e3;
         let info_gbits = (num_cw * k) as f64 / 1e9;
-        let f32_gbps = info_gbits / res_f32.compute_time.as_secs_f64();
-        let i8_gbps = info_gbits / res_i8.compute_time.as_secs_f64();
+        let coded_gbits = (num_cw * n_tx) as f64 / 1e9;
+        let f32_info = info_gbits / f32_t.as_secs_f64();
+        let f32_coded = coded_gbits / f32_t.as_secs_f64();
+        let i8_info = info_gbits / i8_t.as_secs_f64();
+        let i8_coded = coded_gbits / i8_t.as_secs_f64();
 
-        // Single-call end-to-end wall time (PCIe H2D + GPU + D2H + bit unpack)
-        let _ = engine.decode_nr_ldpc_i8(
+        // Single-call end-to-end wall time (PCIe H2D + GPU + D2H, packed bits, zero CPU unpack)
+        let _ = engine.decode_nr_ldpc_i8_packed(
             &proto,
             &llrs_i8,
             llr_scale,
@@ -2054,7 +2070,7 @@ fn run_nr_ldpc_bench(scale: usize, max_iters: u32, norm_factor: f32) -> Result<(
         let mut wall_s = [0.0f64; 5];
         for slot in &mut wall_s {
             let t0 = std::time::Instant::now();
-            let _ = engine.decode_nr_ldpc_i8(
+            let _ = engine.decode_nr_ldpc_i8_packed(
                 &proto,
                 &llrs_i8,
                 llr_scale,
@@ -2066,21 +2082,23 @@ fn run_nr_ldpc_bench(scale: usize, max_iters: u32, norm_factor: f32) -> Result<(
             *slot = t0.elapsed().as_secs_f64();
         }
         wall_s.sort_by(|a, b| a.total_cmp(b));
-        let i8_wall_gbps = info_gbits / wall_s[2];
+        let i8_wall_coded = coded_gbits / wall_s[2];
 
         println!(
-            "{:<28} {:>4} {:>6} {:>5.1}d | {:>7.2} ms {:>6.2} Gb {:>5.2}% | {:>7.2} ms {:>6.2} Gb {:>5.2}% | {:>6.2} Gbps",
+            "{:<28} {:>4} {:>6} {:>4.1}d | {:>6.2} ms {:>5.2} Gb {:>5.2} Gb {:>5.2}% | {:>6.2} ms {:>5.2} Gb {:>5.2} Gb {:>5.2}% | {:>6.2} Gb",
             label,
             code.z,
             num_cw,
             ebno_db,
             f32_ms,
-            f32_gbps,
+            f32_info,
+            f32_coded,
             bler_f32,
             i8_ms,
-            i8_gbps,
+            i8_info,
+            i8_coded,
             bler_i8,
-            i8_wall_gbps,
+            i8_wall_coded,
         );
     }
     Ok(())

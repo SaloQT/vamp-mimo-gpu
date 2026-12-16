@@ -490,6 +490,87 @@ pub unsafe extern "C" fn vamp_mimo_decode_nr_ldpc_i8(
     }
 }
 
+/// Run batched native 3GPP TS 38.212 5G NR Layered Quasi-Cyclic LDPC decoding (`i8` LLRs,
+/// 32-bit packed output bits, zero CPU bit-unpacking).
+///
+/// Writes `[num_codewords * ceil(k / 32)]` little-endian `u32` words directly into `out_packed_words`
+/// (8x less host RAM traffic, matching 5G NR CRC-24A/B & cuPHY conventions).
+///
+/// # Safety
+/// `handle` must be a valid pointer from `vamp_mimo_create`, and each input/output buffer pointer
+/// must be valid for the exact element count determined by `(k, n_tx, num_codewords)`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vamp_mimo_decode_nr_ldpc_i8_packed(
+    handle: *const VampMimoHandle,
+    bg_id: u32,
+    k: u32,
+    n_tx: u32,
+    in_llrs_i8: *const i8,
+    llr_scale: f32,
+    num_codewords: u32,
+    max_iters: u32,
+    norm_factor: f32,
+    out_packed_words: *mut u32,
+    out_converged: *mut u8,
+    out_compute_ms: *mut f64,
+) -> i32 {
+    if handle.is_null() || in_llrs_i8.is_null() || out_packed_words.is_null() {
+        return -1;
+    }
+    let Some(bg) = nr_bg_from_id(bg_id) else {
+        return -1;
+    };
+    let ncw = num_codewords as usize;
+    if ncw == 0 || !llr_scale.is_finite() || llr_scale <= 0.0 {
+        return -1;
+    }
+    let Some(proto) = NrQcProto::try_new(k as usize, n_tx as usize, bg) else {
+        return -1;
+    };
+    let words_per_cw = proto.k.div_ceil(32);
+    let total_in = ncw.saturating_mul(proto.n_tx);
+    let total_out = ncw.saturating_mul(words_per_cw);
+
+    // SAFETY: Caller guarantees buffer sizes match `(k, n_tx, num_codewords)`.
+    let (h, llrs, words_out) = unsafe {
+        (
+            &*handle,
+            slice::from_raw_parts(in_llrs_i8, total_in),
+            slice::from_raw_parts_mut(out_packed_words, total_out),
+        )
+    };
+
+    match h.engine.decode_nr_ldpc_i8_packed(
+        &proto,
+        llrs,
+        llr_scale,
+        ncw,
+        max_iters,
+        norm_factor,
+        false,
+    ) {
+        Ok(res) => {
+            words_out.copy_from_slice(&res.packed_bits);
+            if !out_converged.is_null() {
+                // SAFETY: Caller guarantees `out_converged` has `num_codewords` bytes.
+                let conv_out = unsafe { slice::from_raw_parts_mut(out_converged, ncw) };
+                for (dst, &ok) in conv_out.iter_mut().zip(res.converged.iter()) {
+                    *dst = u8::from(ok);
+                }
+            }
+            if !out_compute_ms.is_null() {
+                // SAFETY: Non-null caller pointer.
+                unsafe {
+                    *out_compute_ms = res.compute_time.as_secs_f64() * 1e3;
+                }
+            }
+            0
+        }
+        Err(_) => -3,
+    }
+}
+
 /// Run batched GPU OFDM DMRS pilot-aided channel estimation (LS + Wiener/LMMSE or Linear interpolation).
 ///
 /// All complex buffers use interleaved `[re, im]` `f32` layout (binary-compatible with `np.complex64`).

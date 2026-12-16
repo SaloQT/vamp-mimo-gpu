@@ -1195,6 +1195,7 @@ fn gpu_native_layered_qc_nr_ldpc_recovers_bg1_bg2_f32_and_i8_up_to_z384() {
         (640, 1280, 11, 2.8, "QC BG2 Z=72 odd"),
         (1920, 2560, 9, 4.2, "QC BG1 Z=88 R=3/4 odd"),
         (4096, 8192, 7, 2.5, "QC BG1 Z=192 R=1/2 odd"),
+        (8448, 25344, 5, 2.0, "QC BG1 Z=384 R=1/3 full-46"),
         (8448, 16896, 5, 2.5, "QC BG1 Z=384 R=1/2 max"),
         (8448, 9504, 5, 5.5, "QC BG1 Z=384 R=8/9 peak"),
     ] {
@@ -1247,5 +1248,21 @@ fn gpu_native_layered_qc_nr_ldpc_recovers_bg1_bg2_f32_and_i8_up_to_z384() {
             res_i8.converged.iter().all(|&c| c),
             "{tag}: native QC i8 decoder expected all codewords converged"
         );
+
+        let res_pk = engine
+            .decode_nr_ldpc_i8_packed(&proto, &all_tx_i8, 0.25, num_cw, 12, 0.75, false)
+            .expect("qc i8 packed decode");
+        assert_eq!(res_pk.words_per_cw, k.div_ceil(32));
+        for cw in 0..num_cw {
+            for b in 0..k {
+                let got = ((res_pk.packed_bits[cw * res_pk.words_per_cw + (b / 32)] >> (b % 32))
+                    & 1) as u8;
+                assert_eq!(
+                    got,
+                    all_info[cw * k + b],
+                    "{tag}: packed bit mismatch at cw={cw}, bit={b}"
+                );
+            }
+        }
     }
 }

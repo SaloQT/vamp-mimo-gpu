@@ -130,6 +130,26 @@ int32_t vamp_mimo_decode_nr_ldpc_i8(
 );
 
 /*
+ * Native 3GPP TS 38.212 5G NR Layered Quasi-Cyclic LDPC decoder (BG1 & BG2, 8-bit int8 LLRs,
+ * 32-bit packed output bits, zero CPU bit-unpacking).
+ * Writes [num_codewords * ((k + 31) / 32)] little-endian uint32_t words into out_packed_words.
+ */
+int32_t vamp_mimo_decode_nr_ldpc_i8_packed(
+    const VampMimoHandle* handle,
+    uint32_t bg_id,
+    uint32_t k,
+    uint32_t n_tx,
+    const int8_t* in_llrs_i8,
+    float llr_scale,
+    uint32_t num_codewords,
+    uint32_t max_iters,
+    float norm_factor,
+    uint32_t* out_packed_words,
+    uint8_t* out_converged,
+    double* out_compute_ms
+);
+
+/*
  * Batched GPU OFDM DMRS Channel Estimator (Orthogonal DFT LS + Frequency Wiener/LMMSE or Linear).
  * All complex buffers use interleaved [re, im] float32 layout (binary-compatible with complex64).
  * out_h_est_c and out_a_est_real may individually be NULL.
