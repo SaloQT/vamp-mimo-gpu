@@ -1266,3 +1266,69 @@ fn gpu_native_layered_qc_nr_ldpc_recovers_bg1_bg2_f32_and_i8_up_to_z384() {
         }
     }
 }
+
+#[test]
+fn gpu_slot_fastpath_handles_batch_growth_mode_switch_and_buffer_resize() {
+    let engine = GpuMimoEngine::new().expect("init GPU");
+    if !engine.info.has_shader_f16 {
+        return;
+    }
+    let mut rng = Rng::new(0x5107_9070_2026);
+    let k = 8448usize;
+    let n_tx = 25344usize;
+    let nr = NrLdpcCode::new(k, n_tx, NrBaseGraph::Auto);
+    let proto = nr.qc_proto();
+
+    // 65 CBs = 1.65 MB of i8 LLRs: crosses pre-mapped slice growth (1 -> 32),
+    // Pk1Par2 -> Pk2 mode switch (> 64), and initial 1 MB slot_llr_buf reallocation,
+    // then shrinks back to 1 CB on the same cached engine.
+    let max_cw = 65usize;
+    let ebno_db = 2.0_f64;
+    let rate = k as f64 / n_tx as f64;
+    let sigma2 = 1.0 / (2.0 * rate * 10.0_f64.powf(ebno_db / 10.0));
+    let noise_std = sigma2.sqrt();
+
+    let mut all_info = Vec::with_capacity(max_cw * k);
+    let mut all_tx_i8 = Vec::with_capacity(max_cw * n_tx);
+    for _ in 0..max_cw {
+        let info: Vec<u8> = (0..k).map(|_| rng.bit()).collect();
+        let tx = nr.encode_tx(&info);
+        for &b in &tx {
+            let x = if b == 1 { 1.0 } else { -1.0 };
+            let y = x + noise_std * rng.normal();
+            let l = (2.0 * y / sigma2) as f32;
+            all_tx_i8.push((l * 4.0).round().clamp(-127.0, 127.0) as i8);
+        }
+        all_info.extend_from_slice(&info);
+    }
+
+    for num_cw in [1usize, 32, 65, 1] {
+        let res = engine
+            .decode_nr_ldpc_i8_packed(
+                &proto,
+                &all_tx_i8[..num_cw * n_tx],
+                0.25,
+                num_cw,
+                12,
+                0.75,
+                false,
+            )
+            .expect("slot fastpath decode");
+        assert_eq!(res.converged.len(), num_cw);
+        assert!(
+            res.converged.iter().all(|&c| c),
+            "num_cw={num_cw}: expected all codewords converged"
+        );
+        for cw in 0..num_cw {
+            for b in 0..k {
+                let got =
+                    ((res.packed_bits[cw * res.words_per_cw + (b / 32)] >> (b % 32)) & 1) as u8;
+                assert_eq!(
+                    got,
+                    all_info[cw * k + b],
+                    "num_cw={num_cw}: bit mismatch at cw={cw}, bit={b}"
+                );
+            }
+        }
+    }
+}

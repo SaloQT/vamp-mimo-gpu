@@ -24,6 +24,10 @@ use crate::nr_ldpc::{NrBaseGraph, NrQcProto};
 pub enum NrQcJitMode {
     /// Single codeword per workgroup using native `f16` (100% all-LDS up to BG1 Z=384).
     Pk1,
+    /// Single codeword per workgroup with 2x parallel row lanes (`2 * Z` threads/WG) for minimum
+    /// single-slot latency on deep codes (`M_b >= 12`), halving VGPRs and running paired
+    /// column-disjoint extension rows simultaneously.
+    Pk1Par2,
     /// Two codewords per workgroup in lockstep native `vec2<f16>` SIMD + 1-shift `bitcast<u32>` signs.
     Pk2,
 }
@@ -75,10 +79,14 @@ pub fn generate_nr_qc_wgsl(
     let m_b = proto.m_b_used;
     let sys_tx = k - 2 * z;
     let n_par_tx = proto.n_tx - sys_tx;
-    let wg_size = z.next_multiple_of(32) as u32;
-    let exact_wg = (wg_size as usize) == z;
+    let half_wg = z.next_multiple_of(32) as u32;
+    let wg_size = match mode {
+        NrQcJitMode::Pk1Par2 => half_wg * 2,
+        NrQcJitMode::Pk1 | NrQcJitMode::Pk2 => half_wg,
+    };
+    let exact_wg = (half_wg as usize) == z;
     let cw_per_wg: u32 = match mode {
-        NrQcJitMode::Pk1 => 1,
+        NrQcJitMode::Pk1 | NrQcJitMode::Pk1Par2 => 1,
         NrQcJitMode::Pk2 => 2,
     };
 
@@ -108,7 +116,7 @@ pub fn generate_nr_qc_wgsl(
     }
 
     let elem_bytes = match mode {
-        NrQcJitMode::Pk1 => 2usize,
+        NrQcJitMode::Pk1 | NrQcJitMode::Pk1Par2 => 2usize,
         NrQcJitMode::Pk2 => 4usize,
     };
     let usable_lds_bytes = max_wg_shared_bytes.saturating_sub(512);
@@ -120,7 +128,8 @@ pub fn generate_nr_qc_wgsl(
         let is_pure_filler = cb * z >= k && (cb + 1) * z <= k_ldpc;
         if is_pure_filler {
             col_loc[cb] = ColLoc::PureFiller;
-        } else if cb >= k_b && col_deg[cb] > 0 && col_all_shift0[cb] {
+        } else if mode != NrQcJitMode::Pk1Par2 && cb >= k_b && col_deg[cb] > 0 && col_all_shift0[cb]
+        {
             col_loc[cb] = ColLoc::LocalReg;
         } else {
             active_cols.push(cb);
@@ -158,44 +167,91 @@ pub fn generate_nr_qc_wgsl(
     }
 
     // Core row ordering + greedy graph coloring of extension rows 4..m_b:
-    // For high-rate BG1 (`m_b <= 9`), running row 1 ([0] only) before row 0 ([0,1]) immediately
-    // recovers both punctured systematic columns on iteration 0 so clean blocks exit in 1 iter!
+    // - For high-rate BG1 (`m_b <= 9`), running row 1 ([0] only) before row 0 ([0,1]) immediately
+    //   recovers both punctured systematic columns on iteration 0 so clean blocks exit in 1 iter.
+    // - For deeper BG1 (`m_b >= 11`) and BG2 (`m_b >= 10`) codes, running single-punctured
+    //   low-degree extension rows FIRST (sorted by degree ascending, colored into column-disjoint
+    //   pairs), then remaining extension rows, then core rows `[1, 2, 0, 3]` (BG1) / `[0..4]` (BG2)
+    //   recovers punctured columns 0 & 1 with strong low-degree messages before high-degree core
+    //   rows execute, cutting convergence by ~1.0 - 1.3 iterations with zero extra barriers.
     let core_rows = m_b.min(4);
     let mut layers: Vec<Vec<usize>> = Vec::new();
-    if proto.bg == NrBaseGraph::Bg1 && (4..=9).contains(&m_b) {
-        layers.push(vec![1]);
-        layers.push(vec![0]);
-        layers.push(vec![2]);
-        layers.push(vec![3]);
-    } else {
-        for r in 0..core_rows {
-            layers.push(vec![r]);
+    let color_rows = |order: Vec<usize>, out: &mut Vec<Vec<usize>>| {
+        let mut ext_layers: Vec<(u32, Vec<usize>)> = Vec::new();
+        for r in order {
+            let mut mask = 0u32;
+            for &(cb, _) in &rows[r] {
+                mask |= 1u32 << cb;
+            }
+            if let Some(layer) = ext_layers.iter_mut().find(|(m, _)| (*m & mask) == 0) {
+                layer.0 |= mask;
+                layer.1.push(r);
+            } else {
+                ext_layers.push((mask, vec![r]));
+            }
         }
-    }
-    let mut ext_order: Vec<usize> = (core_rows..m_b).collect();
-    if n_spill_cols > 0 {
-        ext_order.sort_by_key(|&r| {
-            let touches = rows[r]
-                .iter()
-                .any(|&(cb, _)| matches!(col_loc[cb], ColLoc::Spill(_)));
-            (!touches, r)
-        });
-    }
-    let mut ext_layers: Vec<(u32, Vec<usize>)> = Vec::new();
-    for r in ext_order {
-        let mut mask = 0u32;
-        for &(cb, _) in &rows[r] {
-            mask |= 1u32 << cb;
+        for (_, grp) in ext_layers {
+            out.push(grp);
         }
-        if let Some(layer) = ext_layers.iter_mut().find(|(m, _)| (*m & mask) == 0) {
-            layer.0 |= mask;
-            layer.1.push(r);
+    };
+
+    let use_sp_first =
+        (proto.bg == NrBaseGraph::Bg1 && m_b >= 11) || (proto.bg == NrBaseGraph::Bg2 && m_b >= 10);
+
+    if use_sp_first {
+        let mut sp_rows: Vec<usize> = Vec::new();
+        let mut dp_rows: Vec<usize> = Vec::new();
+        for (r, row) in rows.iter().enumerate().take(m_b).skip(core_rows) {
+            let has0 = row.iter().any(|&(cb, _)| cb == 0);
+            let has1 = row.iter().any(|&(cb, _)| cb == 1);
+            if has0 ^ has1 {
+                sp_rows.push(r);
+            } else {
+                dp_rows.push(r);
+            }
+        }
+        let sort_key = |&r: &usize| {
+            let touches_spill = n_spill_cols > 0
+                && rows[r]
+                    .iter()
+                    .any(|&(cb, _)| matches!(col_loc[cb], ColLoc::Spill(_)));
+            (!touches_spill, rows[r].len(), r)
+        };
+        sp_rows.sort_by_key(sort_key);
+        dp_rows.sort_by_key(sort_key);
+        color_rows(sp_rows, &mut layers);
+        color_rows(dp_rows, &mut layers);
+        if proto.bg == NrBaseGraph::Bg1 && core_rows == 4 {
+            layers.push(vec![1]);
+            layers.push(vec![2]);
+            layers.push(vec![0]);
+            layers.push(vec![3]);
         } else {
-            ext_layers.push((mask, vec![r]));
+            for r in 0..core_rows {
+                layers.push(vec![r]);
+            }
         }
-    }
-    for (_, grp) in ext_layers {
-        layers.push(grp);
+    } else {
+        if proto.bg == NrBaseGraph::Bg1 && (4..=9).contains(&m_b) {
+            layers.push(vec![1]);
+            layers.push(vec![0]);
+            layers.push(vec![2]);
+            layers.push(vec![3]);
+        } else {
+            for r in 0..core_rows {
+                layers.push(vec![r]);
+            }
+        }
+        let mut ext_order: Vec<usize> = (core_rows..m_b).collect();
+        if n_spill_cols > 0 {
+            ext_order.sort_by_key(|&r| {
+                let touches = rows[r]
+                    .iter()
+                    .any(|&(cb, _)| matches!(col_loc[cb], ColLoc::Spill(_)));
+                (!touches, r)
+            });
+        }
+        color_rows(ext_order, &mut layers);
     }
 
     let layer_touches_spill: Vec<bool> = layers
@@ -211,6 +267,7 @@ pub fn generate_nr_qc_wgsl(
 
     let compress_ext = match mode {
         NrQcJitMode::Pk1 => m_b > 26,
+        NrQcJitMode::Pk1Par2 => false, // balanced across 2 lanes -> <= 21 ext rows per lane
         NrQcJitMode::Pk2 => m_b > 24,
     };
     let direct_syn = m_b <= 12;
@@ -226,6 +283,23 @@ pub fn generate_nr_qc_wgsl(
             &layers,
             &layer_touches_spill,
             wg_size,
+            exact_wg,
+            is_i8,
+            use_subgroups,
+            compress_ext,
+            direct_syn,
+            sys_tx,
+            n_par_tx,
+        ),
+        NrQcJitMode::Pk1Par2 => emit_pk1_par2_wgsl(
+            proto,
+            &rows,
+            &col_loc,
+            n_lds_cols,
+            n_spill_cols,
+            &layers,
+            &layer_touches_spill,
+            half_wg,
             exact_wg,
             is_i8,
             use_subgroups,
@@ -257,6 +331,7 @@ pub fn generate_nr_qc_wgsl(
         wgsl,
         entry_point: match mode {
             NrQcJitMode::Pk1 => "ldpc_qc_jit_pk1",
+            NrQcJitMode::Pk1Par2 => "ldpc_qc_jit_pk1_par2",
             NrQcJitMode::Pk2 => "ldpc_qc_jit_pk2",
         },
         wg_size,
@@ -461,12 +536,12 @@ fn ldpc_qc_jit_pk1(
     let ext_count = m_b.saturating_sub(4);
     let ext_pairs = ext_count.div_ceil(2);
     if compress_ext {
-        for r in core_rows..m_b {
-            writeln!(s, "    var c_w_{r}: u32 = 0u;").unwrap();
+        for slot in 0..ext_count {
+            writeln!(s, "    var c_w_e{slot}: u32 = 0u;").unwrap();
         }
     } else {
-        for r in core_rows..m_b {
-            writeln!(s, "    var c_m_{r} = vec2<f16>(0.0h, 0.0h);").unwrap();
+        for slot in 0..ext_count {
+            writeln!(s, "    var c_m_e{slot} = vec2<f16>(0.0h, 0.0h);").unwrap();
         }
         for p in 0..ext_pairs {
             writeln!(s, "    var c_sp_{p}: u32 = 0u;").unwrap();
@@ -558,6 +633,7 @@ fn ldpc_qc_jit_pk1(
                 emit_row_pk1(
                     &mut s,
                     r,
+                    r.saturating_sub(4),
                     &rows[r],
                     col_loc,
                     z,
@@ -618,6 +694,7 @@ fn ldpc_qc_jit_pk1(
             emit_row_pk1(
                 &mut s,
                 r,
+                r.saturating_sub(4),
                 &rows[r],
                 col_loc,
                 z,
@@ -659,7 +736,7 @@ fn ldpc_qc_jit_pk1(
         )
         .unwrap();
     } else {
-        writeln!(s, "            if (it >= 2u || params.max_iters <= 2u) {{").unwrap();
+        writeln!(s, "            if (it >= 1u || params.max_iters <= 1u) {{").unwrap();
         if use_subgroups {
             writeln!(
                 s,
@@ -818,6 +895,664 @@ fn ldpc_qc_jit_pk1(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn emit_pk1_par2_wgsl(
+    proto: &NrQcProto,
+    rows: &[Vec<(usize, usize)>],
+    col_loc: &[ColLoc],
+    n_lds_cols: usize,
+    n_spill_cols: usize,
+    layers: &[Vec<usize>],
+    layer_touches_spill: &[bool],
+    half_wg: u32,
+    exact_wg: bool,
+    is_i8: bool,
+    use_subgroups: bool,
+    compress_ext: bool,
+    direct_syn: bool,
+    sys_tx: usize,
+    n_par_tx: usize,
+) -> String {
+    let z = proto.z;
+    let k = proto.k;
+    let k_ldpc = proto.k_ldpc;
+    let k_b = proto.k_b_info;
+    let n_core = proto.n_core;
+    let m_b = proto.m_b_used;
+    let wg_size = half_wg * 2;
+    let lds_cap = (n_lds_cols * z).max(1);
+    let words_per_cw = k.div_ceil(32);
+    let fast_i8 = is_i8 && proto.n_tx.is_multiple_of(4) && z.is_multiple_of(4);
+    let use_ballot_out = use_subgroups
+        && n_spill_cols == 0
+        && exact_wg
+        && z.is_multiple_of(64)
+        && k.is_multiple_of(z);
+    let unroll_it0 = direct_syn;
+
+    // Assign every row statically to lane 0 or lane 1 so paired column-disjoint rows run
+    // simultaneously in parallel AND singleton extension rows are load-balanced across both
+    // halves (keeping <= 21 extension VGPR slots per half even for BG1 M_b = 46!).
+    let mut owner = vec![0usize; m_b];
+    let mut slot_of = vec![0usize; m_b];
+    let mut ext_rows_by_half: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
+    let mut all_rows_by_half: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
+    for grp in layers {
+        if grp.len() == 1 {
+            let r = grp[0];
+            let h = if r < 4 || ext_rows_by_half[0].len() <= ext_rows_by_half[1].len() {
+                0
+            } else {
+                1
+            };
+            owner[r] = h;
+            if r >= 4 {
+                slot_of[r] = ext_rows_by_half[h].len();
+                ext_rows_by_half[h].push(r);
+            }
+            all_rows_by_half[h].push(r);
+        } else {
+            for (pos, &r) in grp.iter().enumerate() {
+                let h = if r < 4 { 0 } else { pos & 1 };
+                owner[r] = h;
+                if r >= 4 {
+                    slot_of[r] = ext_rows_by_half[h].len();
+                    ext_rows_by_half[h].push(r);
+                }
+                all_rows_by_half[h].push(r);
+            }
+        }
+    }
+    let max_ext_slots = ext_rows_by_half[0].len().max(ext_rows_by_half[1].len());
+    let ext_pairs = max_ext_slots.div_ceil(2);
+
+    let mut s = String::with_capacity(16 * 1024);
+    emit_header(&mut s, is_i8, proto.n_tx);
+    if n_spill_cols > 0 {
+        writeln!(
+            s,
+            "@group(0) @binding(4) var<storage, read_write> g_spill: array<f16>;"
+        )
+        .unwrap();
+    }
+    let sg_builtins = if use_subgroups {
+        if use_ballot_out {
+            "\n    @builtin(subgroup_invocation_id) sg_lid: u32,\n    @builtin(subgroup_size) sg_size: u32,"
+        } else {
+            "\n    @builtin(subgroup_invocation_id) sg_lid: u32,"
+        }
+    } else {
+        ""
+    };
+    writeln!(
+        s,
+        r#"
+var<workgroup> s_post: array<f16, {lds_cap}u>;
+var<workgroup> s_flags: atomic<u32>;
+var<workgroup> s_ctrl: u32;
+
+@compute @workgroup_size({wg_size}u)
+fn ldpc_qc_jit_pk1_par2(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,{sg_builtins}
+) {{
+    let cw = wg_id.x;
+    let half = u32(lid.x >= {half_wg}u);
+    let t = lid.x - half * {half_wg}u;
+    let valid = cw < params.num_codewords;
+    let is_act = valid{act_guard};
+    let alpha_h = f16(params.norm_factor);
+    let cap_h = min(alpha_h * 25.0h, 25.0h);
+    let neg_sc = f16(-params.llr_scale);
+"#,
+        act_guard = if exact_wg {
+            "".to_string()
+        } else {
+            format!(" && t < {z}u")
+        },
+    )
+    .unwrap();
+
+    if fast_i8 {
+        writeln!(
+            s,
+            "    let base_w_cw = cw * {}u + (t >> 2u);\n    let byte_sh = (t & 3u) * 8u;",
+            proto.n_tx / 4
+        )
+        .unwrap();
+    }
+    if compress_ext {
+        writeln!(s, "    let alpha_q8_h = f16(params.norm_factor * 8.0);").unwrap();
+    }
+    if n_spill_cols > 0 {
+        writeln!(s, "    let spill_base = cw * {}u;", n_spill_cols * z).unwrap();
+    }
+
+    let core_rows = m_b.min(4);
+    for r in 0..core_rows {
+        writeln!(s, "    var c_m_{r} = vec2<f16>(0.0h, 0.0h);").unwrap();
+        writeln!(s, "    var c_s_{r}: u32 = 0u;").unwrap();
+    }
+    if compress_ext {
+        for slot in 0..max_ext_slots {
+            writeln!(s, "    var c_w_e{slot}: u32 = 0u;").unwrap();
+        }
+    } else {
+        for slot in 0..max_ext_slots {
+            writeln!(s, "    var c_m_e{slot} = vec2<f16>(0.0h, 0.0h);").unwrap();
+        }
+        for p in 0..ext_pairs {
+            writeln!(s, "    var c_sp_{p}: u32 = 0u;").unwrap();
+        }
+    }
+    for p in 0..ext_pairs {
+        writeln!(s, "    var lext_p{p} = vec2<f16>(0.0h, 0.0h);").unwrap();
+    }
+
+    // 1. 2x-parallel initial channel LLR load (half 0 loads even active cols & its own ext rows;
+    //    half 1 loads odd active cols & its own ext rows).
+    let active_load_cols: Vec<usize> = (0..n_core)
+        .filter(|&cb| col_loc[cb] != ColLoc::PureFiller)
+        .collect();
+    writeln!(s, "    if (is_act) {{").unwrap();
+    for (h, h_ext) in ext_rows_by_half.iter().enumerate() {
+        if h == 0 {
+            writeln!(s, "        if (half == 0u) {{").unwrap();
+        } else {
+            writeln!(s, "        }} else {{").unwrap();
+        }
+        for (idx_a, &cb) in active_load_cols.iter().enumerate() {
+            if (idx_a & 1) != h {
+                continue;
+            }
+            let val_expr = if cb < 2 {
+                "0.0h".to_string()
+            } else if cb < k_b {
+                let base_off = (cb - 2) * z;
+                let ld = fast_load_expr_s("cw", base_off, is_i8, fast_i8);
+                if let Some(cut) = partial_filler_cut(cb, z, k, k_ldpc) {
+                    format!("select(64.0h, {ld}, t < {cut}u)")
+                } else {
+                    ld
+                }
+            } else {
+                let par_off = (cb - k_b) * z;
+                if par_off + z <= n_par_tx {
+                    fast_load_expr_s("cw", sys_tx + par_off, is_i8, fast_i8)
+                } else if par_off >= n_par_tx {
+                    "0.0h".to_string()
+                } else {
+                    let lim = n_par_tx - par_off;
+                    let ld = fast_load_expr_s("cw", sys_tx + par_off, is_i8, fast_i8);
+                    format!("select(0.0h, {ld}, t < {lim}u)")
+                }
+            };
+            match col_loc[cb] {
+                ColLoc::PureFiller | ColLoc::LocalReg => {}
+                ColLoc::Lds(slot) => {
+                    writeln!(s, "            s_post[{}u + t] = {val_expr};", slot * z).unwrap();
+                }
+                ColLoc::Spill(slot) => {
+                    writeln!(
+                        s,
+                        "            g_spill[spill_base + {}u + t] = {val_expr};",
+                        slot * z
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        let h_pairs = h_ext.len().div_ceil(2);
+        for p in 0..h_pairs {
+            let r0 = h_ext[2 * p];
+            let expr0 = ext_llr_expr_pk1(r0, z, sys_tx, n_par_tx, is_i8, fast_i8);
+            let expr1 = if 2 * p + 1 < h_ext.len() {
+                ext_llr_expr_pk1(h_ext[2 * p + 1], z, sys_tx, n_par_tx, is_i8, fast_i8)
+            } else {
+                "0.0h".to_string()
+            };
+            writeln!(s, "            lext_p{p} = vec2<f16>({expr0}, {expr1});").unwrap();
+        }
+    }
+    writeln!(s, "        }}\n    }}").unwrap();
+
+    writeln!(
+        s,
+        r#"    if (lid.x == 0u) {{
+        atomicStore(&s_flags, 0u);
+        s_ctrl = select(1u, 0u, valid && params.max_iters > 0u);
+    }}"#
+    )
+    .unwrap();
+    if n_spill_cols > 0 {
+        writeln!(s, "    storageBarrier();").unwrap();
+    }
+    writeln!(
+        s,
+        r#"    var converged = 0u;
+    if (workgroupUniformLoad(&s_ctrl) == 0u) {{"#
+    )
+    .unwrap();
+
+    let emit_layer_par2 =
+        |s: &mut String, grp: &[usize], is_it0: bool, direct_s: bool, ind: &str| {
+            let mut h0_rows = Vec::new();
+            let mut h1_rows = Vec::new();
+            for &r in grp {
+                if owner[r] == 0 {
+                    h0_rows.push(r);
+                } else {
+                    h1_rows.push(r);
+                }
+            }
+            if !h0_rows.is_empty() && !h1_rows.is_empty() {
+                writeln!(s, "{ind}if (is_act) {{").unwrap();
+                writeln!(s, "{ind}    if (half == 0u) {{").unwrap();
+                for r in h0_rows {
+                    emit_row_pk1(
+                        s,
+                        r,
+                        slot_of[r],
+                        &rows[r],
+                        col_loc,
+                        z,
+                        k,
+                        k_ldpc,
+                        r >= 4 && compress_ext,
+                        direct_s,
+                        is_it0,
+                    );
+                }
+                writeln!(s, "{ind}    }} else {{").unwrap();
+                for r in h1_rows {
+                    emit_row_pk1(
+                        s,
+                        r,
+                        slot_of[r],
+                        &rows[r],
+                        col_loc,
+                        z,
+                        k,
+                        k_ldpc,
+                        r >= 4 && compress_ext,
+                        direct_s,
+                        is_it0,
+                    );
+                }
+                writeln!(s, "{ind}    }}\n{ind}}}").unwrap();
+            } else if !h0_rows.is_empty() {
+                writeln!(s, "{ind}if (is_act && half == 0u) {{").unwrap();
+                for r in h0_rows {
+                    emit_row_pk1(
+                        s,
+                        r,
+                        slot_of[r],
+                        &rows[r],
+                        col_loc,
+                        z,
+                        k,
+                        k_ldpc,
+                        r >= 4 && compress_ext,
+                        direct_s,
+                        is_it0,
+                    );
+                }
+                writeln!(s, "{ind}}}").unwrap();
+            } else {
+                writeln!(s, "{ind}if (is_act && half == 1u) {{").unwrap();
+                for r in h1_rows {
+                    emit_row_pk1(
+                        s,
+                        r,
+                        slot_of[r],
+                        &rows[r],
+                        col_loc,
+                        z,
+                        k,
+                        k_ldpc,
+                        r >= 4 && compress_ext,
+                        direct_s,
+                        is_it0,
+                    );
+                }
+                writeln!(s, "{ind}}}").unwrap();
+            }
+        };
+
+    let emit_syn_par2 = |s: &mut String, ind: &str| {
+        writeln!(s, "{ind}if (half == 0u) {{").unwrap();
+        for &r in &all_rows_by_half[0] {
+            emit_single_row_syn_pk1(
+                s,
+                r,
+                slot_of[r],
+                &rows[r],
+                col_loc,
+                z,
+                k,
+                k_ldpc,
+                &format!("{ind}    "),
+            );
+        }
+        writeln!(s, "{ind}}} else {{").unwrap();
+        for &r in &all_rows_by_half[1] {
+            emit_single_row_syn_pk1(
+                s,
+                r,
+                slot_of[r],
+                &rows[r],
+                col_loc,
+                z,
+                k,
+                k_ldpc,
+                &format!("{ind}    "),
+            );
+        }
+        writeln!(s, "{ind}}}").unwrap();
+    };
+
+    if unroll_it0 {
+        writeln!(s, "        var ext_h_lo = 0u;\n        var ext_h_hi = 0u;").unwrap();
+        for (li, grp) in layers.iter().enumerate() {
+            emit_layer_par2(&mut s, grp, true, true, "        ");
+            if layer_touches_spill[li] {
+                writeln!(s, "        storageBarrier();").unwrap();
+            }
+            writeln!(s, "        workgroupBarrier();").unwrap();
+        }
+        writeln!(s, "        var syn = 0u;\n        if (is_act) {{").unwrap();
+        emit_syn_par2(&mut s, "            ");
+        writeln!(s, "        }}").unwrap();
+        if use_subgroups {
+            writeln!(
+                s,
+                "        let ws = subgroupOr(syn);\n        if (sg_lid == 0u && ws != 0u) {{ atomicOr(&s_flags, 1u); }}"
+            )
+            .unwrap();
+        } else {
+            writeln!(s, "        if (syn != 0u) {{ atomicOr(&s_flags, 1u); }}").unwrap();
+        }
+        writeln!(
+            s,
+            r#"        workgroupBarrier();
+        if (lid.x == 0u) {{
+            let sf = atomicLoad(&s_flags);
+            atomicStore(&s_flags, 0u);
+            s_ctrl = select(0u, 1u, sf == 0u);
+        }}
+        if (workgroupUniformLoad(&s_ctrl) != 0u) {{
+            converged = 1u;
+        }} else {{
+        for (var it: u32 = 1u; it < params.max_iters; it = it + 1u) {{"#
+        )
+        .unwrap();
+    } else {
+        writeln!(
+            s,
+            "        for (var it: u32 = 0u; it < params.max_iters; it = it + 1u) {{"
+        )
+        .unwrap();
+    }
+
+    if !unroll_it0 {
+        writeln!(s, "            let not_first = it > 0u;").unwrap();
+    }
+    writeln!(
+        s,
+        "            var ext_h_lo = 0u;\n            var ext_h_hi = 0u;"
+    )
+    .unwrap();
+    if !direct_syn {
+        writeln!(s, "            var local_err = 0u;").unwrap();
+    }
+
+    for (li, grp) in layers.iter().enumerate() {
+        emit_layer_par2(&mut s, grp, false, direct_syn, "            ");
+        let is_last_layer = li + 1 == layers.len();
+        if !is_last_layer || direct_syn {
+            if layer_touches_spill[li] {
+                writeln!(s, "            storageBarrier();").unwrap();
+            }
+            writeln!(s, "            workgroupBarrier();").unwrap();
+        }
+    }
+
+    if direct_syn {
+        writeln!(s, "            var syn = 0u;\n            if (is_act) {{").unwrap();
+        emit_syn_par2(&mut s, "                ");
+        writeln!(s, "            }}").unwrap();
+        if use_subgroups {
+            writeln!(
+                s,
+                "            let ws = subgroupOr(syn);\n            if (sg_lid == 0u && ws != 0u) {{ atomicOr(&s_flags, 1u); }}"
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                s,
+                "            if (syn != 0u) {{ atomicOr(&s_flags, 1u); }}"
+            )
+            .unwrap();
+        }
+        writeln!(
+            s,
+            r#"            workgroupBarrier();
+            if (lid.x == 0u) {{
+                let sf = atomicLoad(&s_flags);
+                atomicStore(&s_flags, 0u);
+                s_ctrl = select(0u, 1u, sf == 0u);
+            }}
+            if (workgroupUniformLoad(&s_ctrl) != 0u) {{
+                converged = 1u;
+                break;
+            }}"#
+        )
+        .unwrap();
+    } else {
+        writeln!(s, "            if (it >= 1u || params.max_iters <= 1u) {{").unwrap();
+        if use_subgroups {
+            writeln!(
+                s,
+                r#"                let wf = subgroupOr(local_err);
+                if (sg_lid == 0u && wf != 0u) {{
+                    atomicOr(&s_flags, 1u);
+                }}"#
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                s,
+                r#"                if (local_err != 0u) {{
+                    atomicOr(&s_flags, 1u);
+                }}"#
+            )
+            .unwrap();
+        }
+        if *layer_touches_spill.last().unwrap_or(&false) {
+            writeln!(s, "                storageBarrier();").unwrap();
+        }
+        writeln!(
+            s,
+            r#"                workgroupBarrier();
+                if (lid.x == 0u) {{
+                    let fl = atomicLoad(&s_flags);
+                    atomicStore(&s_flags, 0u);
+                    s_ctrl = select(0u, 1u, fl == 0u);
+                }}
+                if (workgroupUniformLoad(&s_ctrl) != 0u) {{
+                    var syn = 0u;
+                    if (is_act) {{"#
+        )
+        .unwrap();
+        emit_syn_par2(&mut s, "                        ");
+        writeln!(s, "                    }}").unwrap();
+        if use_subgroups {
+            writeln!(
+                s,
+                r#"                    let ws = subgroupOr(syn);
+                    if (sg_lid == 0u && ws != 0u) {{
+                        atomicOr(&s_flags, 1u);
+                    }}"#
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                s,
+                r#"                    if (syn != 0u) {{
+                        atomicOr(&s_flags, 1u);
+                    }}"#
+            )
+            .unwrap();
+        }
+        writeln!(
+            s,
+            r#"                    workgroupBarrier();
+                    if (lid.x == 0u) {{
+                        let sf = atomicLoad(&s_flags);
+                        atomicStore(&s_flags, 0u);
+                        s_ctrl = select(0u, 1u, sf == 0u);
+                    }}
+                    if (workgroupUniformLoad(&s_ctrl) != 0u) {{
+                        converged = 1u;
+                        break;
+                    }}
+                }}
+            }} else {{"#
+        )
+        .unwrap();
+        if *layer_touches_spill.last().unwrap_or(&false) {
+            writeln!(s, "                storageBarrier();").unwrap();
+        }
+        writeln!(s, "                workgroupBarrier();\n            }}").unwrap();
+    }
+
+    writeln!(s, "        }}").unwrap();
+    if unroll_it0 {
+        writeln!(s, "        }}").unwrap();
+    }
+    writeln!(s, "    }}").unwrap();
+
+    // 4. 2x-parallel 32-bit packed output bit writing.
+    if use_ballot_out {
+        let sys_cols = k / z;
+        let mid_col = sys_cols / 2;
+        let words_per_col = z / 32;
+        writeln!(
+            s,
+            r#"    let base = cw * {words_per_cw}u;
+    let w_lane = t >> 5u;
+    if (half == 0u) {{
+        for (var cb: u32 = 0u; cb < {mid_col}u; cb = cb + 1u) {{
+            let b = subgroupBallot(s_post[cb * {z}u + t] < 0.0h);
+            if (valid && sg_lid == 0u) {{
+                let w = cb * {words_per_col}u + w_lane;
+                out_bits[base + w] = b.x;
+                if (sg_size == 64u) {{
+                    out_bits[base + w + 1u] = b.y;
+                }}
+            }}
+        }}
+    }} else {{
+        for (var cb: u32 = {mid_col}u; cb < {sys_cols}u; cb = cb + 1u) {{
+            let b = subgroupBallot(s_post[cb * {z}u + t] < 0.0h);
+            if (valid && sg_lid == 0u) {{
+                let w = cb * {words_per_col}u + w_lane;
+                out_bits[base + w] = b.x;
+                if (sg_size == 64u) {{
+                    out_bits[base + w + 1u] = b.y;
+                }}
+            }}
+        }}
+    }}
+    if (valid && lid.x == 0u) {{
+        out_conv[cw] = converged;
+    }}
+}}"#
+        )
+        .unwrap();
+    } else {
+        writeln!(
+            s,
+            r#"    if (valid) {{
+        let base = cw * {words_per_cw}u;
+        var w = lid.x;
+        loop {{
+            if (w >= {words_per_cw}u) {{ break; }}
+            let bit0 = w * 32u;
+            let bit_end = min(bit0 + 32u, {k}u);
+            var word = 0u;
+            for (var v: u32 = bit0; v < bit_end; v = v + 1u) {{"#
+        )
+        .unwrap();
+        if n_spill_cols == 0 {
+            writeln!(
+                s,
+                r#"                if (s_post[v] < 0.0h) {{
+                    word = word | (1u << (v - bit0));
+                }}"#
+            )
+            .unwrap();
+        } else {
+            emit_sys_bit_check_pk1(&mut s, col_loc, k_b, z);
+        }
+        writeln!(
+            s,
+            r#"            }}
+            out_bits[base + w] = word;
+            w = w + {wg_size}u;
+        }}
+        if (lid.x == 0u) {{
+            out_conv[cw] = converged;
+        }}
+    }}
+}}"#
+        )
+        .unwrap();
+    }
+
+    s
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_single_row_syn_pk1(
+    s: &mut String,
+    r: usize,
+    ext_slot: usize,
+    edges: &[(usize, usize)],
+    col_loc: &[ColLoc],
+    z: usize,
+    k: usize,
+    k_ldpc: usize,
+    indent: &str,
+) {
+    write!(s, "{indent}{{ var sp = ").unwrap();
+    if r >= 4 {
+        if ext_slot < 32 {
+            write!(s, "((ext_h_lo >> {ext_slot}u) & 1u)").unwrap();
+        } else {
+            write!(s, "((ext_h_hi >> {}u) & 1u)", ext_slot - 32).unwrap();
+        }
+    } else {
+        write!(s, "0u").unwrap();
+    }
+    writeln!(s, ";").unwrap();
+    for &(cb, sh) in edges {
+        let idx = emit_idx_expr(sh, z);
+        if let Some(cut) = partial_filler_cut(cb, z, k, k_ldpc) {
+            let rd = read_post_expr_pk1(cb, col_loc[cb], z, "idx_s");
+            writeln!(
+                s,
+                "{indent}  {{ let idx_s = {idx}; if (idx_s < {cut}u) {{ sp = sp ^ u32({rd} < 0.0h); }} }}"
+            )
+            .unwrap();
+        } else {
+            let rd = read_post_expr_pk1(cb, col_loc[cb], z, &idx);
+            writeln!(s, "{indent}  sp = sp ^ u32({rd} < 0.0h);").unwrap();
+        }
+    }
+    writeln!(s, "{indent}  syn = syn | sp; }}").unwrap();
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_direct_syn_check_pk1(
     s: &mut String,
     rows: &[Vec<(usize, usize)>],
@@ -930,6 +1665,7 @@ fn write_post_stmt_pk1(cb: usize, loc: ColLoc, z: usize, idx_expr: &str, val: &s
 fn emit_row_pk1(
     s: &mut String,
     r: usize,
+    ext_slot: usize,
     edges: &[(usize, usize)],
     col_loc: &[ColLoc],
     z: usize,
@@ -946,7 +1682,7 @@ fn emit_row_pk1(
         if compressed {
             writeln!(
                 s,
-                r#"                    let ow = select(0u, c_w_{r}, {nf});
+                r#"                    let ow = select(0u, c_w_e{ext_slot}, {nf});
                     let om1 = f16((ow >> 14u) & 0xFFu) * 0.125h;
                     let om2 = f16((ow >> 22u) & 0xFFu) * 0.125h;
                     let om1i = (ow >> 10u) & 0xFu;
@@ -974,8 +1710,8 @@ fn emit_row_pk1(
                 .unwrap();
             }
         } else {
-            let p = (r - 4) / 2;
-            let shift = if (r - 4).is_multiple_of(2) {
+            let p = ext_slot / 2;
+            let shift = if ext_slot.is_multiple_of(2) {
                 0u32
             } else {
                 16u32
@@ -983,8 +1719,8 @@ fn emit_row_pk1(
             if direct_syn {
                 writeln!(
                     s,
-                    r#"                    let om1 = c_m_{r}.x;
-                    let om2 = c_m_{r}.y;
+                    r#"                    let om1 = c_m_e{ext_slot}.x;
+                    let om2 = c_m_e{ext_slot}.y;
                     let oeff = c_sp_{p} >> {shift}u;
                     let om1i = (oeff >> 10u) & 0xFu;"#
                 )
@@ -992,8 +1728,8 @@ fn emit_row_pk1(
             } else {
                 writeln!(
                     s,
-                    r#"                    let om1 = select(0.0h, c_m_{r}.x, not_first);
-                    let om2 = select(0.0h, c_m_{r}.y, not_first);
+                    r#"                    let om1 = select(0.0h, c_m_e{ext_slot}.x, not_first);
+                    let om2 = select(0.0h, c_m_e{ext_slot}.y, not_first);
                     let oeff = c_sp_{p} >> {shift}u;
                     let om1i = (oeff >> 10u) & 0xFu;"#
                 )
@@ -1093,8 +1829,8 @@ fn emit_row_pk1(
     }
 
     if r >= 4 {
-        let p = (r - 4) / 2;
-        let comp = if (r - 4).is_multiple_of(2) { "x" } else { "y" };
+        let p = ext_slot / 2;
+        let comp = if ext_slot.is_multiple_of(2) { "x" } else { "y" };
         let mask_e = 1u32 << deg;
         writeln!(
             s,
@@ -1124,12 +1860,20 @@ fn emit_row_pk1(
                     let sc2 = f16(q2) * 0.125h;"#
         )
         .unwrap();
-    } else {
+    } else if r < 4 {
         writeln!(
             s,
             r#"                    let sc1 = min(alpha_h * min1, cap_h);
                     let sc2 = min(alpha_h * min2, cap_h);
                     c_m_{r} = vec2<f16>(sc1, sc2);"#
+        )
+        .unwrap();
+    } else {
+        writeln!(
+            s,
+            r#"                    let sc1 = min(alpha_h * min1, cap_h);
+                    let sc2 = min(alpha_h * min2, cap_h);
+                    c_m_e{ext_slot} = vec2<f16>(sc1, sc2);"#
         )
         .unwrap();
     }
@@ -1186,7 +1930,7 @@ fn emit_row_pk1(
 
     if r >= 4 {
         let mask_e = 1u32 << deg;
-        let eb = r - 4;
+        let eb = ext_slot;
         writeln!(
             s,
             r#"                    let is_me = ae == min1;
@@ -1224,7 +1968,7 @@ fn emit_row_pk1(
     if compressed {
         writeln!(
             s,
-            "                    c_w_{r} = eff | ((m1i & 0xFu) << 10u) | (q1 << 14u) | (q2 << 22u);"
+            "                    c_w_e{ext_slot} = eff | ((m1i & 0xFu) << 10u) | (q1 << 14u) | (q2 << 22u);"
         )
         .unwrap();
     } else if r < 4 {
@@ -1234,8 +1978,8 @@ fn emit_row_pk1(
         )
         .unwrap();
     } else {
-        let p = (r - 4) / 2;
-        if (r - 4).is_multiple_of(2) {
+        let p = ext_slot / 2;
+        if ext_slot.is_multiple_of(2) {
             writeln!(
                 s,
                 "                    c_sp_{p} = (c_sp_{p} & 0xFFFF0000u) | (eff | ((m1i & 0xFu) << 10u));"
@@ -1674,7 +2418,7 @@ fn ldpc_qc_jit_pk2(
         )
         .unwrap();
     } else {
-        writeln!(s, "            if (it >= 2u || params.max_iters <= 2u) {{").unwrap();
+        writeln!(s, "            if (it >= 1u || params.max_iters <= 1u) {{").unwrap();
         writeln!(
             s,
             "                let fmask = select((local_err_bits >> 15u) & 1u, 0u, d0) | select((local_err_bits >> 30u) & 2u, 0u, d1);"

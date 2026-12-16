@@ -165,6 +165,7 @@ pub struct GpuInfo {
     pub has_shader_f16: bool,
     pub has_subgroups: bool,
     pub has_timestamp_query: bool,
+    pub has_mappable_primary_buffers: bool,
 }
 
 /// Output + detailed wall-clock breakdown of a batched GPU detection run.
@@ -332,6 +333,7 @@ struct NrQcBufferCache {
     proto_key: Option<NrQcProtoKey>,
     proto_buf: Option<wgpu::Buffer>,
     params_buf: Option<wgpu::Buffer>,
+    last_params: Option<[u8; std::mem::size_of::<NrQcParams>()]>,
     llr_byte_cap: usize,
     llr_buf: Option<wgpu::Buffer>,
     llr_upload_staging: Option<wgpu::Buffer>,
@@ -350,6 +352,17 @@ struct NrQcBufferCache {
     spill_buf: Option<wgpu::Buffer>,
     jit_bg_key: Option<(NrQcJitKey, usize, usize, usize, usize)>,
     jit_bind_group: Option<wgpu::BindGroup>,
+    // Zero-copy host-mapped primary storage buffers for low-latency single-slot (1..128 CB) decoding.
+    slot_llr_cap: usize,
+    slot_llr_buf: Option<wgpu::Buffer>,
+    slot_llr_mapped: bool,
+    slot_llr_mapped_len: usize,
+    slot_bits_cap: usize,
+    slot_conv_cap: usize,
+    slot_bits_offset: u64,
+    slot_out_buf: Option<wgpu::Buffer>,
+    slot_jit_bg_key: Option<(NrQcJitKey, usize, usize, usize, usize)>,
+    slot_jit_bind_group: Option<wgpu::BindGroup>,
 }
 
 /// Persistent cached GPU buffers for zero-reallocation LDPC decoding (Python / Sionna / C ABI).
@@ -539,6 +552,8 @@ impl GpuMimoEngine {
         let has_shader_f16 = adapter_feats.contains(wgpu::Features::SHADER_F16);
         let has_subgroups = adapter_feats.contains(wgpu::Features::SUBGROUP);
         let has_timestamp_query = adapter_feats.contains(wgpu::Features::TIMESTAMP_QUERY);
+        let has_mappable_primary_buffers =
+            adapter_feats.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
         let mut required_features = wgpu::Features::empty();
         if has_shader_f16 {
             required_features |= wgpu::Features::SHADER_F16;
@@ -551,6 +566,9 @@ impl GpuMimoEngine {
             if adapter_feats.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS) {
                 required_features |= wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
             }
+        }
+        if has_mappable_primary_buffers {
+            required_features |= wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
         }
 
         let (device, queue) = adapter
@@ -814,6 +832,7 @@ impl GpuMimoEngine {
             has_shader_f16,
             has_subgroups,
             has_timestamp_query,
+            has_mappable_primary_buffers,
         };
 
         let (
@@ -896,6 +915,24 @@ impl GpuMimoEngine {
                 timeout: None,
             })
             .context("GPU poll failed")?;
+        Ok(())
+    }
+
+    /// Low-latency spin-poll until `done` reaches `target` (falls back to OS wait after 2 ms).
+    fn poll_until_ready(&self, done: &std::sync::atomic::AtomicU8, target: u8) -> Result<()> {
+        use std::sync::atomic::Ordering;
+        let spin_deadline = Instant::now() + Duration::from_millis(2);
+        while done.load(Ordering::Acquire) < target {
+            let _ = self.device.poll(wgpu::PollType::Poll);
+            if done.load(Ordering::Acquire) >= target {
+                return Ok(());
+            }
+            if Instant::now() >= spin_deadline {
+                self.sync()?;
+                break;
+            }
+            std::hint::spin_loop();
+        }
         Ok(())
     }
 
@@ -3751,10 +3788,17 @@ impl GpuMimoEngine {
         let is_i8 = input_mode != 0;
 
         let mode_env = std::env::var("VAMP_LDPC_MODE").unwrap_or_default();
+        let slot_fast_env = std::env::var("VAMP_LDPC_SLOT_FAST").unwrap_or_default();
         let wg_needed = proto.z.next_multiple_of(32) as u32;
         let use_jit = self.info.has_shader_f16
             && wg_needed <= self.info.max_workgroup_size_x
             && mode_env != "generic";
+        let use_slot_fastpath = use_jit
+            && self.info.has_mappable_primary_buffers
+            && !warmup
+            && num_codewords <= 128
+            && aligned_llr_bytes <= 4 * 1024 * 1024
+            && slot_fast_env != "0";
 
         let mut cache = self
             .nr_qc_cache
@@ -3768,9 +3812,355 @@ impl GpuMimoEngine {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }));
+            cache.last_params = None;
             cache.bg_key = None;
             cache.jit_bg_key = None;
+            cache.slot_jit_bg_key = None;
         }
+
+        // Fast zero-copy single-slot path (1..128 CBs on Vulkan/Metal with MAPPABLE_PRIMARY_BUFFERS):
+        // Uses persistent host-mapped primary storage buffers (zero H2D/D2H CopyBufferToBuffer,
+        // zero StagingBelt allocation, pre-mapped LLR input across consecutive slots, and spin-poll).
+        if use_slot_fastpath {
+            use std::sync::{
+                Arc,
+                atomic::{AtomicU8, Ordering},
+            };
+
+            let t0 = Instant::now();
+            let max_lds_bytes = (self.info.max_workgroup_storage_kb as usize) * 1024;
+            let can_par2 =
+                proto.m_b_used >= 12 && (wg_needed * 2) <= self.info.max_workgroup_size_x;
+            let jit_mode = match mode_env.as_str() {
+                "pk1" => NrQcJitMode::Pk1,
+                "pk1p2" if can_par2 => NrQcJitMode::Pk1Par2,
+                "pk1p2" => NrQcJitMode::Pk1,
+                "pk2" => NrQcJitMode::Pk2,
+                _ => {
+                    if num_codewords <= 64 {
+                        if can_par2 {
+                            NrQcJitMode::Pk1Par2
+                        } else {
+                            NrQcJitMode::Pk1
+                        }
+                    } else {
+                        NrQcJitMode::Pk2
+                    }
+                }
+            };
+            let jit_key = NrQcJitKey {
+                bg: proto.bg,
+                k: proto.k,
+                n_tx: proto.n_tx,
+                z: proto.z,
+                mode: jit_mode,
+                is_i8,
+                use_subgroups: self.info.has_subgroups,
+            };
+            if let std::collections::hash_map::Entry::Vacant(e) = cache.jit_pipelines.entry(jit_key)
+            {
+                let prog = generate_nr_qc_wgsl(
+                    proto,
+                    jit_mode,
+                    is_i8,
+                    self.info.has_subgroups,
+                    max_lds_bytes,
+                );
+                let label = format!(
+                    "nr_qc_jit_{:?}_z{}_k{}_n{}_{:?}_{}",
+                    proto.bg,
+                    proto.z,
+                    proto.k,
+                    proto.n_tx,
+                    jit_mode,
+                    if is_i8 { "i8" } else { "f32" }
+                );
+                let module = pollster::block_on(compile_wgsl(&self.device, &label, &prog.wgsl))?;
+                let pipe = self
+                    .device
+                    .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        label: Some(&label),
+                        layout: None,
+                        module: &module,
+                        entry_point: Some(prog.entry_point),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        cache: None,
+                    });
+                e.insert((pipe, prog));
+            }
+            let (cw_per_wg, n_spill_cols) = {
+                let (_, prog) = cache.jit_pipelines.get(&jit_key).expect("jit prog");
+                (prog.cw_per_wg as usize, prog.n_spill_cols)
+            };
+            let workgroups = num_codewords.div_ceil(cw_per_wg) as u32;
+            let elem_bytes = if cw_per_wg == 2 { 4usize } else { 2usize };
+            let spill_bytes = if n_spill_cols > 0 {
+                (workgroups as usize) * n_spill_cols * proto.z * elem_bytes
+            } else {
+                0
+            };
+            if spill_bytes > cache.spill_byte_cap {
+                cache.spill_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("nr_qc_jit_spill_cached"),
+                    size: spill_bytes as u64,
+                    usage: wgpu::BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                }));
+                cache.spill_byte_cap = spill_bytes;
+                cache.jit_bg_key = None;
+                cache.slot_jit_bg_key = None;
+            }
+
+            if cache.slot_llr_cap < aligned_llr_bytes {
+                let new_cap = aligned_llr_bytes.max(1024 * 1024);
+                cache.slot_llr_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("nr_qc_slot_llr_primary"),
+                    size: new_cap as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::MAP_WRITE,
+                    mapped_at_creation: true,
+                }));
+                cache.slot_llr_cap = new_cap;
+                cache.slot_llr_mapped = true;
+                cache.slot_llr_mapped_len = new_cap;
+                cache.slot_jit_bg_key = None;
+            }
+            if cache.slot_bits_cap < total_bit_words || cache.slot_conv_cap < num_codewords {
+                let new_bits_cap = total_bit_words.max(cache.slot_bits_cap).max(32 * 1024);
+                let new_conv_cap = num_codewords.max(cache.slot_conv_cap).max(128);
+                let align =
+                    (self.device.limits().min_storage_buffer_offset_alignment as usize).max(256);
+                let bits_offset = (new_conv_cap * 4).next_multiple_of(align);
+                let total_out_bytes = bits_offset + new_bits_cap * 4;
+                cache.slot_out_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("nr_qc_slot_out_primary"),
+                    size: total_out_bytes as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                }));
+                cache.slot_bits_cap = new_bits_cap;
+                cache.slot_conv_cap = new_conv_cap;
+                cache.slot_bits_offset = bits_offset as u64;
+                cache.slot_jit_bg_key = None;
+            }
+
+            let wanted_sbg = (
+                jit_key,
+                cache.slot_llr_cap,
+                cache.slot_bits_cap,
+                cache.slot_conv_cap,
+                if n_spill_cols > 0 {
+                    cache.spill_byte_cap
+                } else {
+                    0
+                },
+            );
+            if cache.slot_jit_bg_key != Some(wanted_sbg) {
+                let (pipe, _) = cache.jit_pipelines.get(&jit_key).expect("jit pipe");
+                let params_buf = cache.params_buf.as_ref().expect("params");
+                let llr_buf = cache.slot_llr_buf.as_ref().expect("slot_llr");
+                let out_buf = cache.slot_out_buf.as_ref().expect("slot_out");
+                let bits_region_size = std::num::NonZeroU64::new((cache.slot_bits_cap * 4) as u64);
+                let conv_region_size = std::num::NonZeroU64::new((cache.slot_conv_cap * 4) as u64);
+                let mut entries = vec![
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: llr_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: out_buf,
+                            offset: cache.slot_bits_offset,
+                            size: bits_region_size,
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: out_buf,
+                            offset: 0,
+                            size: conv_region_size,
+                        }),
+                    },
+                ];
+                if n_spill_cols > 0 {
+                    let spill_buf = cache.spill_buf.as_ref().expect("spill");
+                    entries.push(wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: spill_buf.as_entire_binding(),
+                    });
+                }
+                cache.slot_jit_bind_group =
+                    Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("nr_qc_slot_jit_bg_cached"),
+                        layout: &pipe.get_bind_group_layout(0),
+                        entries: &entries,
+                    }));
+                cache.slot_jit_bg_key = Some(wanted_sbg);
+            }
+
+            let params_val = NrQcParams {
+                z: proto.z as u32,
+                k: proto.k as u32,
+                k_ldpc: proto.k_ldpc as u32,
+                n_tx: proto.n_tx as u32,
+                n_core: proto.n_core as u32,
+                m_b: proto.m_b_used as u32,
+                num_codewords: num_codewords as u32,
+                max_iters,
+                norm_factor,
+                llr_scale,
+                input_mode,
+                words_per_cw: words_per_cw as u32,
+                off_col_ptr: proto.off_col_ptr,
+                off_col_edges: proto.off_col_edges,
+                _pad0: 0,
+                _pad1: 0,
+            };
+            let params_bytes: [u8; std::mem::size_of::<NrQcParams>()] = bytemuck::cast(params_val);
+            if cache.last_params != Some(params_bytes) {
+                let params_buf = cache.params_buf.as_ref().expect("params");
+                self.queue.write_buffer(params_buf, 0, &params_bytes);
+                cache.last_params = Some(params_bytes);
+            }
+
+            // Ensure primary LLR buffer is mapped for at least `aligned_llr_bytes`.
+            if cache.slot_llr_mapped && cache.slot_llr_mapped_len < aligned_llr_bytes {
+                cache.slot_llr_mapped = false;
+                cache.slot_llr_mapped_len = 0;
+                cache.slot_llr_buf.as_ref().expect("slot_llr").unmap();
+            }
+            if !cache.slot_llr_mapped {
+                let slot_llr = cache.slot_llr_buf.as_ref().expect("slot_llr");
+                let done_u = Arc::new(AtomicU8::new(0));
+                let err_u = Arc::new(AtomicU8::new(0));
+                let d_cl = Arc::clone(&done_u);
+                let e_cl = Arc::clone(&err_u);
+                slot_llr.slice(..aligned_llr_bytes as u64).map_async(
+                    wgpu::MapMode::Write,
+                    move |res| {
+                        if res.is_err() {
+                            e_cl.store(1, Ordering::Release);
+                        }
+                        d_cl.fetch_add(1, Ordering::AcqRel);
+                    },
+                );
+                self.poll_until_ready(&done_u, 1)?;
+                ensure!(
+                    err_u.load(Ordering::Acquire) == 0,
+                    "Slot LLR primary map_async(Write) failed"
+                );
+                cache.slot_llr_mapped = true;
+                cache.slot_llr_mapped_len = aligned_llr_bytes;
+            }
+
+            {
+                let slot_llr = cache.slot_llr_buf.as_ref().expect("slot_llr");
+                let mut view = slot_llr
+                    .slice(..aligned_llr_bytes as u64)
+                    .get_mapped_range_mut()
+                    .context("Failed to map slot LLR primary buffer")?;
+                view.slice(..raw_llr_bytes.len())
+                    .copy_from_slice(raw_llr_bytes);
+                if aligned_llr_bytes > raw_llr_bytes.len() {
+                    view.slice(raw_llr_bytes.len()..aligned_llr_bytes).fill(0);
+                }
+            }
+            cache.slot_llr_mapped = false;
+            cache.slot_llr_mapped_len = 0;
+            cache.slot_llr_buf.as_ref().expect("slot_llr").unmap();
+
+            let (pipe, _) = cache.jit_pipelines.get(&jit_key).expect("jit pipe");
+            let bg = cache.slot_jit_bind_group.as_ref().expect("slot_bg");
+            let mut enc = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("nr-qc-slot-fast"),
+                });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(0, bg, &[]);
+                pass.dispatch_workgroups(workgroups, 1, 1);
+            }
+            self.queue.submit(Some(enc.finish()));
+
+            // Single compact MAP_READ (conv at offset 0, bits right after at slot_bits_offset)
+            // + immediate re-map of LLR input for the next slot.
+            let bits_off = cache.slot_bits_offset as usize;
+            let bits_bytes = total_bit_words * 4;
+            let conv_bytes = num_codewords * 4;
+            let out_map_end = (bits_off + bits_bytes) as u64;
+            let (packed_bits, converged) = {
+                let slot_out = cache.slot_out_buf.as_ref().expect("slot_out");
+                let slot_llr = cache.slot_llr_buf.as_ref().expect("slot_llr");
+                let out_slice = slot_out.slice(..out_map_end);
+
+                let done = Arc::new(AtomicU8::new(0));
+                let failed = Arc::new(AtomicU8::new(0));
+                let (d1, f1) = (Arc::clone(&done), Arc::clone(&failed));
+                out_slice.map_async(wgpu::MapMode::Read, move |res| {
+                    if res.is_err() {
+                        f1.fetch_or(1, Ordering::AcqRel);
+                    }
+                    d1.fetch_add(1, Ordering::AcqRel);
+                });
+                let (d2, f2) = (Arc::clone(&done), Arc::clone(&failed));
+                slot_llr.slice(..aligned_llr_bytes as u64).map_async(
+                    wgpu::MapMode::Write,
+                    move |res| {
+                        if res.is_err() {
+                            f2.fetch_or(2, Ordering::AcqRel);
+                        }
+                        d2.fetch_add(1, Ordering::AcqRel);
+                    },
+                );
+
+                self.poll_until_ready(&done, 2)?;
+                let err_bits = failed.load(Ordering::Acquire);
+                if err_bits != 0 {
+                    if (err_bits & 1) == 0 {
+                        slot_out.unmap();
+                    }
+                    if (err_bits & 2) == 0 {
+                        slot_llr.unmap();
+                    }
+                    anyhow::bail!("Slot primary buffer map_async failed (mask {err_bits})");
+                }
+
+                let (packed_bits, converged) = {
+                    let data = out_slice
+                        .get_mapped_range()
+                        .context("Failed to map slot output buffer")?;
+                    let converged = bytemuck::cast_slice::<u8, u32>(&data[..conv_bytes])
+                        .iter()
+                        .map(|&c| c != 0)
+                        .collect();
+                    let packed_bits =
+                        bytemuck::cast_slice::<u8, u32>(&data[bits_off..bits_off + bits_bytes])
+                            .to_vec();
+                    (packed_bits, converged)
+                };
+                slot_out.unmap();
+                (packed_bits, converged)
+            };
+            cache.slot_llr_mapped = true;
+            cache.slot_llr_mapped_len = aligned_llr_bytes;
+
+            return Ok(GpuLdpcPackedOutput {
+                packed_bits,
+                words_per_cw,
+                converged,
+                compute_time: t0.elapsed(),
+                readback_time: Duration::ZERO,
+                gpu_kernel_time: None,
+            });
+        }
+
         if cache.llr_byte_cap < aligned_llr_bytes {
             cache.llr_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("nr_qc_in_llrs_cached"),
@@ -3826,9 +4216,24 @@ impl GpuMimoEngine {
         let workgroups: u32;
         if use_jit {
             let max_lds_bytes = (self.info.max_workgroup_storage_kb as usize) * 1024;
+            let can_par2 =
+                proto.m_b_used >= 12 && (wg_needed * 2) <= self.info.max_workgroup_size_x;
             let jit_mode = match mode_env.as_str() {
                 "pk1" => NrQcJitMode::Pk1,
-                _ => NrQcJitMode::Pk2,
+                "pk1p2" if can_par2 => NrQcJitMode::Pk1Par2,
+                "pk1p2" => NrQcJitMode::Pk1,
+                "pk2" => NrQcJitMode::Pk2,
+                _ => {
+                    if num_codewords <= 64 {
+                        if can_par2 {
+                            NrQcJitMode::Pk1Par2
+                        } else {
+                            NrQcJitMode::Pk1
+                        }
+                    } else {
+                        NrQcJitMode::Pk2
+                    }
+                }
             };
             let jit_key = NrQcJitKey {
                 bg: proto.bg,
@@ -4072,6 +4477,31 @@ impl GpuMimoEngine {
             }
         }
 
+        let params_val = NrQcParams {
+            z: proto.z as u32,
+            k: proto.k as u32,
+            k_ldpc: proto.k_ldpc as u32,
+            n_tx: proto.n_tx as u32,
+            n_core: proto.n_core as u32,
+            m_b: proto.m_b_used as u32,
+            num_codewords: num_codewords as u32,
+            max_iters,
+            norm_factor,
+            llr_scale,
+            input_mode,
+            words_per_cw: words_per_cw as u32,
+            off_col_ptr: proto.off_col_ptr,
+            off_col_edges: proto.off_col_edges,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        let params_bytes: [u8; std::mem::size_of::<NrQcParams>()] = bytemuck::cast(params_val);
+        if cache.last_params != Some(params_bytes) {
+            let params_buf = cache.params_buf.as_ref().expect("params");
+            self.queue.write_buffer(params_buf, 0, &params_bytes);
+            cache.last_params = Some(params_bytes);
+        }
+
         let pipe: &wgpu::ComputePipeline = if use_jit {
             let (jk, _, _, _, _) = cache.jit_bg_key.expect("jit_bg_key");
             &cache.jit_pipelines.get(&jk).expect("jit pipe").0
@@ -4094,36 +4524,12 @@ impl GpuMimoEngine {
             cache.bind_group.as_ref().expect("bind_group")
         };
 
-        let params_buf = cache.params_buf.as_ref().expect("params");
         let llr_buf = cache.llr_buf.as_ref().expect("llr");
         let llr_upload = cache.llr_upload_staging.as_ref().expect("llr_upload");
         let out_bits_buf = cache.out_bits_buf.as_ref().expect("bits");
         let out_conv_buf = cache.out_conv_buf.as_ref().expect("conv");
         let bits_staging = cache.bits_staging.as_ref().expect("bits_staging");
         let conv_staging = cache.conv_staging.as_ref().expect("conv_staging");
-
-        self.queue.write_buffer(
-            params_buf,
-            0,
-            bytemuck::bytes_of(&NrQcParams {
-                z: proto.z as u32,
-                k: proto.k as u32,
-                k_ldpc: proto.k_ldpc as u32,
-                n_tx: proto.n_tx as u32,
-                n_core: proto.n_core as u32,
-                m_b: proto.m_b_used as u32,
-                num_codewords: num_codewords as u32,
-                max_iters,
-                norm_factor,
-                llr_scale,
-                input_mode,
-                words_per_cw: words_per_cw as u32,
-                off_col_ptr: proto.off_col_ptr,
-                off_col_edges: proto.off_col_edges,
-                _pad0: 0,
-                _pad1: 0,
-            }),
-        );
         // Upload LLRs: for large payloads (> 8 MB), use persistent MAP_WRITE staging to avoid
         // wgpu's StagingBelt allocating/freeing huge temporary Vulkan buffers on every call.
         let use_persistent_upload = aligned_llr_bytes > 8 * 1024 * 1024;

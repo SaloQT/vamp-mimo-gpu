@@ -164,6 +164,9 @@ pub enum Commands {
         /// Normalized Min-Sum alpha scaling factor.
         #[arg(long, default_value_t = 0.75)]
         norm: f32,
+        /// Run real-time single-slot (1..32 code blocks) microsecond latency sweep (OAI ldpctest workload).
+        #[arg(long, default_value_t = false)]
+        slot_latency: bool,
     },
 }
 
@@ -175,13 +178,14 @@ pub fn run(cli: Cli) -> Result<()> {
             println!("Backend     : {}", engine.info.backend);
             println!("Device Type : {}", engine.info.device_type);
             println!(
-                "Limits      : max_storage={} MB, max_workgroup_shared={} KB, max_wg_x={}, shader_f16={}, subgroups={}, timestamps={}",
+                "Limits      : max_storage={} MB, max_workgroup_shared={} KB, max_wg_x={}, shader_f16={}, subgroups={}, timestamps={}, mappable_primary={}",
                 engine.info.max_storage_binding_mb,
                 engine.info.max_workgroup_storage_kb,
                 engine.info.max_workgroup_size_x,
                 engine.info.has_shader_f16,
                 engine.info.has_subgroups,
-                engine.info.has_timestamp_query
+                engine.info.has_timestamp_query,
+                engine.info.has_mappable_primary_buffers
             );
             Ok(())
         }
@@ -248,7 +252,18 @@ pub fn run(cli: Cli) -> Result<()> {
             snr_max,
             snr_step,
         ),
-        Commands::Ldpc { scale, iters, norm } => run_nr_ldpc_bench(scale, iters, norm),
+        Commands::Ldpc {
+            scale,
+            iters,
+            norm,
+            slot_latency,
+        } => {
+            if slot_latency {
+                run_nr_ldpc_slot_latency_bench(iters, norm)
+            } else {
+                run_nr_ldpc_bench(scale, iters, norm)
+            }
+        }
     }
 }
 
@@ -2100,6 +2115,188 @@ fn run_nr_ldpc_bench(scale: usize, max_iters: u32, norm_factor: f32) -> Result<(
             bler_i8,
             i8_wall_coded,
         );
+    }
+    Ok(())
+}
+
+fn run_nr_ldpc_slot_latency_bench(max_iters: u32, norm_factor: f32) -> Result<()> {
+    use crate::nr_ldpc::{NrBaseGraph, NrLdpcCode};
+
+    let engine = GpuMimoEngine::new()?;
+    println!(
+        "====================================================================================================================="
+    );
+    println!(
+        "5G NR REAL-TIME SINGLE-SLOT QC-LDPC LATENCY (1..32 CBs) | {} ({}, f16={}, sg={}, ts={}, map_pri={})",
+        engine.info.name,
+        engine.info.backend,
+        engine.info.has_shader_f16,
+        engine.info.has_subgroups,
+        engine.info.has_timestamp_query,
+        engine.info.has_mappable_primary_buffers
+    );
+    println!(
+        "Packed int8 C ABI path (H2D + GPU decode + D2H packed words, zero CPU unpack) | max_iters={max_iters}, alpha={norm_factor:.2}"
+    );
+    println!(
+        "====================================================================================================================="
+    );
+    println!(
+        "{:<26} {:>4} {:>4} {:>5} | {:>10} | {:>10} {:>10} {:>10} | {:>8} {:>6}",
+        "5G NR Code (TS 38.212)",
+        "Z",
+        "CBs",
+        "EbN0",
+        "GPU Kern",
+        "Wall p50",
+        "Wall p95",
+        "Wall p99",
+        "WallC",
+        "BLER"
+    );
+    println!(
+        "{:-<26}-{:->4}-{:->4}-{:->5}-+-{:->10}-+-{:->10}-{:->10}-{:->10}-+-{:->8}-{:->6}",
+        "", "", "", "", "", "", "", "", "", ""
+    );
+
+    let cases: [(&str, usize, usize, f64, &[usize]); 5] = [
+        ("BG2 K=640,  N=1280, R=1/2", 640, 1280, 2.5, &[1, 8, 32]),
+        ("BG1 K=4096, N=8192, R=1/2", 4096, 8192, 2.0, &[1, 8, 32]),
+        (
+            "BG1 K=8448, N=9504, R=8/9",
+            8448,
+            9504,
+            5.2,
+            &[1, 4, 8, 16, 32],
+        ),
+        (
+            "BG1 K=8448, N=16896,R=1/2",
+            8448,
+            16896,
+            2.0,
+            &[1, 4, 8, 16, 32],
+        ),
+        (
+            "BG1 K=8448, N=25344,R=1/3",
+            8448,
+            25344,
+            1.5,
+            &[1, 4, 8, 16, 32],
+        ),
+    ];
+
+    let mut rng = Rng::new(0x5A10_0A10_5107_2026);
+    for (label, k, n_tx, ebno_db, cb_list) in cases {
+        let code = NrLdpcCode::new(k, n_tx, NrBaseGraph::Auto);
+        let proto = code.qc_proto();
+        let max_cbs = *cb_list.iter().max().unwrap_or(&32);
+
+        let mut uniq_info = Vec::with_capacity(max_cbs);
+        let mut uniq_tx = Vec::with_capacity(max_cbs);
+        for _ in 0..max_cbs {
+            let info: Vec<u8> = (0..k).map(|_| (rng.next_u64() & 1) as u8).collect();
+            let tx = code.encode_tx(&info);
+            uniq_info.push(info);
+            uniq_tx.push(tx);
+        }
+
+        let rate = k as f64 / n_tx as f64;
+        let sigma2 = 1.0 / (2.0 * rate * 10.0_f64.powf(ebno_db / 10.0));
+        let sigma = sigma2.sqrt();
+        let inv_llr_scale = 4.0_f32;
+        let llr_scale = 1.0 / inv_llr_scale;
+
+        let mut all_llrs_i8 = vec![0_i8; max_cbs * n_tx];
+        for (cw, tx) in uniq_tx.iter().enumerate().take(max_cbs) {
+            let base = cw * n_tx;
+            for i in 0..n_tx {
+                let x = if tx[i] != 0 { 1.0 } else { -1.0 };
+                let y = x + sigma * rng.normal();
+                let l = (2.0 * y / sigma2) as f32;
+                all_llrs_i8[base + i] = (l * inv_llr_scale).round().clamp(-127.0, 127.0) as i8;
+            }
+        }
+
+        for &num_cw in cb_list {
+            let llrs_slice = &all_llrs_i8[..num_cw * n_tx];
+            // Warm up un-timed real-time slot path (compiles JIT pipeline + boosts GPU clock)
+            let mut last_slot_res = None;
+            for _ in 0..5 {
+                last_slot_res = Some(engine.decode_nr_ldpc_i8_packed(
+                    &proto,
+                    llrs_slice,
+                    llr_scale,
+                    num_cw,
+                    max_iters,
+                    norm_factor,
+                    false,
+                )?);
+            }
+            let res_slot = last_slot_res.expect("warmup produced result");
+
+            // Verify bit-exact packed output from the actual low-latency slot path
+            let words_per_cw = res_slot.words_per_cw;
+            let mut errs = 0usize;
+            for cw in 0..num_cw {
+                let info = &uniq_info[cw];
+                let mut ok = true;
+                for (b_idx, &exp) in info.iter().enumerate() {
+                    let word = res_slot.packed_bits[cw * words_per_cw + (b_idx / 32)];
+                    let got = ((word >> (b_idx % 32)) & 1) as u8;
+                    if got != exp {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    errs += 1;
+                }
+            }
+            let bler_pct = (errs as f64 / num_cw as f64) * 100.0;
+
+            // Measure 50 consecutive single-slot real-time calls (end-to-end host wall)
+            let n_runs = 50usize;
+            let mut wall_us = Vec::with_capacity(n_runs);
+            for _ in 0..n_runs {
+                let t0 = std::time::Instant::now();
+                let _ = engine.decode_nr_ldpc_i8_packed(
+                    &proto,
+                    llrs_slice,
+                    llr_scale,
+                    num_cw,
+                    max_iters,
+                    norm_factor,
+                    false,
+                )?;
+                wall_us.push(t0.elapsed().as_secs_f64() * 1e6);
+            }
+            wall_us.sort_by(|a, b| a.total_cmp(b));
+            let p50 = wall_us[n_runs / 2];
+            let p95 = wall_us[(n_runs * 95) / 100];
+            let p99 = wall_us[(n_runs * 99) / 100];
+            let wall_coded_gbps = ((num_cw * n_tx) as f64) / (p50 * 1e3);
+
+            // Measure pure GPU kernel latency with hardware TIMESTAMP_QUERY at steady-state clock
+            let res_ts = engine.decode_nr_ldpc_i8_packed(
+                &proto,
+                llrs_slice,
+                llr_scale,
+                num_cw,
+                max_iters,
+                norm_factor,
+                true,
+            )?;
+            let gpu_us = res_ts
+                .gpu_kernel_time
+                .unwrap_or(res_ts.compute_time)
+                .as_secs_f64()
+                * 1e6;
+
+            println!(
+                "{:<26} {:>4} {:>4} {:>4.1}d | {:>7.1} us | {:>7.1} us {:>7.1} us {:>7.1} us | {:>5.2} Gb {:>5.2}%",
+                label, code.z, num_cw, ebno_db, gpu_us, p50, p95, p99, wall_coded_gbps, bler_pct,
+            );
+        }
     }
     Ok(())
 }

@@ -10,13 +10,17 @@
 
 Hardware-verified on an **AMD Radeon RX 9070 XT (Vulkan, zero CUDA)** against **official NVIDIA Sionna 2.2.1 (`PyTorch 2.15.0+cpu`, 16 threads)** and **all-core 32-thread compiled release Rust** on an **AMD Ryzen 9 9950X Zen 5 CPU** (all Python wall times include PyTorch/ctypes + PCIe transfer):
 
-- **JIT Compile-Time Specialized 3GPP TS 38.212 5G NR BG1 & BG2 Layered QC-LDPC (`src/nr_ldpc_jit.rs`, `vec2<f16>` SIMD + 1-shift `bitcast<u32>` signs + VGPR-resident C2V + graph-colored layers + `subgroupOr`/`subgroupBallot` + zero-unpack `i8` packed C ABI):**
-  - **35+ Gbps on a $599 AMD GPU over portable Vulkan/WGSL (`vamp-mimo ldpc --iters 10 --scale 4`, hardware GPU timestamps, `0.00%` BLER on all BG1 codes):**
-    - **BG1 `K=8448, N=9504, R=8/9` (`Z=384` max):** **`31.57 Gbps` info (`35.51 Gbps` coded)** GPU kernel (`2.19 ms` for 8,192 pkts) + **`9.82 Gbps` coded end-to-end over PCIe** (`decode_nr_ldpc_i8_packed`).
-    - **BG2 `K=240, N=480, R=1/2` (`Z=30`):** **`18.50 Gbps` info (`37.00 Gbps` coded)** GPU kernel (`0.43 ms` for 32,768 pkts) + **`9.98 - 10.01 Gbps` coded end-to-end over PCIe**.
-    - **BG1 `K=1920, N=2560, R=3/4` (`Z=88`):** **`20.26 Gbps` info (`27.01 Gbps` coded)** GPU kernel (`1.55 ms` for 16,384 pkts) + **`9.56 Gbps` coded end-to-end over PCIe**.
-    - **BG1 `K=8448, N=16896, R=1/2` (`Z=384` @ `2.0 dB` cliff):** **`6.79 Gbps` info (`13.59 Gbps` coded)** @ `0.00%` BLER (`15.46 Gbps` coded @ 5 iters).
-    - **BG1 `K=8448, N=25344, R=1/3` (`Z=384`, exact `(26112, 8448)` mother code):** **`10.00 Gbps` coded** @ `0.00%` BLER (10 iters); **`14.39 Gbps` transmitted (`14.83 Gbps` full 26,112-bit mother code)** at 5 layered iters = **`231.7 Mbps/CU`** on 64-CU RX 9070 XT - **`+7.3%` faster per compute unit** than the published 2024 EURASIP RTX 4090 CUDA record (`27.63 Gbps` on 128 SMs = `215.9 Mbps/SM`, Liu & Zhao 2024), while beating RTX 4090's `8.02 Gbps` PCIe wall throughput (`9.82 - 10.01 Gbps` packed PCIe wall) and crushing 16-core Xeon AVX-512 (`1.5 - 5.0 Gbps`) by `6x - 10x`!
+- **JIT Compile-Time Specialized 3GPP TS 38.212 5G NR BG1 & BG2 Layered QC-LDPC (`src/nr_ldpc_jit.rs`, `vec2<f16>` SIMD + 1-shift `bitcast<u32>` signs + VGPR-resident C2V + chromatic-optimal single-punctured-first layers + `Pk1Par2` dual-row parallel execution + `subgroupOr`/`subgroupBallot` + zero-copy `MAPPABLE_PRIMARY_BUFFERS` single-slot C ABI):**
+  - **Up to 40.6 Gbps on a $599 AMD GPU over portable Vulkan/WGSL (`vamp-mimo ldpc --iters 10 --scale 4`, hardware GPU timestamps, `0.00%` BLER on all BG1 codes):**
+    - **BG2 `K=240, N=480, R=1/2` (`Z=30`):** **`20.30 Gbps` info (`40.59 Gbps` coded)** GPU kernel (`0.39 ms` for 32,768 pkts) + **`9.99 - 10.97 Gbps` coded end-to-end over PCIe**.
+    - **BG1 `K=8448, N=9504, R=8/9` (`Z=384` max):** **`31.58 Gbps` info (`35.53 Gbps` coded)** GPU kernel (`2.19 ms` for 8,192 pkts) + **`9.46 Gbps` coded end-to-end over PCIe** (`decode_nr_ldpc_i8_packed`).
+    - **BG1 `K=1920, N=2560, R=3/4` (`Z=88`):** **`20.17 Gbps` info (`26.89 Gbps` coded)** GPU kernel (`1.56 ms` for 16,384 pkts) + **`9.13 Gbps` coded end-to-end over PCIe**.
+    - **BG1 `K=4096, N=8192, R=1/2` (`Z=192` @ `2.0 dB`):** **`5.17 Gbps` info (`10.33 Gbps` coded)** @ `0.00%` BLER (`+38%` from single-punctured-first scheduling).
+    - **BG1 `K=8448, N=16896, R=1/2` (`Z=384` @ `2.0 dB` cliff):** **`7.05 Gbps` info (`14.10 Gbps` coded)** @ `0.00%` BLER (`15.46 Gbps` coded @ 5 iters).
+    - **BG1 `K=8448, N=25344, R=1/3` (`Z=384`, exact `(26112, 8448)` mother code):** **`13.44 Gbps` coded** @ `0.00%` BLER (10 iters, `+34%`); **`14.40 Gbps` transmitted (`14.84 Gbps` full 26,112-bit mother code)** at 5 layered iters = **`231.8 Mbps/CU`** on 64-CU RX 9070 XT - **`+7.4%` faster per compute unit** than the published 2024 EURASIP RTX 4090 CUDA record (`27.63 Gbps` on 128 SMs = `215.9 Mbps/SM`, Liu & Zhao 2024), while beating RTX 4090's `8.02 Gbps` PCIe wall throughput (`9.99 - 10.97 Gbps` packed PCIe wall) and crushing 16-core Xeon AVX-512 (`1.5 - 5.0 Gbps`) by `6x - 10x`!
+  - **Real-time 5G NR single-slot latency (`vamp-mimo ldpc --slot-latency`, 1 to 32 CBs per 0.5 ms slot, `0.00%` BLER on every case):**
+    - **`30.8 - 38.0 us` GPU kernel** (`105 - 143 us` end-to-end Windows WDDM host wall p50) for **BG2 `K=640`** and **BG1 `K=8448, R=8/9`** (`1..32 CBs`, up to **`2.13 Gbps`** real-time wall).
+    - **`151 - 171 us` GPU kernel** (`255 - 295 us` wall p50) for **BG1 `K=8448, R=1/2`** (`1..32 CBs`) and **`193 - 224 us` GPU kernel** (`300 - 362 us` wall p50) for full-46-row **BG1 `K=8448, R=1/3`** (`1..32 CBs`, up to **`2.24 Gbps`** wall) - every `1..32 CB` slot fits cleanly inside a `500 us` 30 kHz SCS 5G NR slot budget even over Windows WDDM (~75 us submit floor vs ~15-25 us on Linux `amdgpu` DRM).
   - **1-line Sionna drop-in `SionnaGpuLdpcDecoder(enc)`:** **`2,604.7x` faster wall time** than Sionna `boxplus-phi` (**`2,250.8x`** vs Sionna `minsum`) on **BG1 `K=4096, N=8192`** (`2.70 ms` wall vs `7,041.2 ms`, **`0.00%` BLER** vs `2.73%`), **`2,593.6x` faster** on max-size **BG1 `K=8448, N=16896` (`Z=384`)** (`2.75 ms` vs `7,141.4 ms`, **`2,340.8x`** vs `minsum`), and **`1,000x to 1,113x` faster** across **BG2 `K=240..640`** and **BG1 `K=1920 R=3/4`**.
   - Built-in Rust `NrLdpcCode` (`src/nr_ldpc.rs`, official Tables 5.3.2-1/2/3) matches `sionna.phy.fec.ldpc.LDPC5GEncoder` **bit-for-bit (0/12,512 mismatches)** across BG1 & BG2 including exact `2*Z` systematic puncturing and zero-filler shortening.
 - **Soft-Output MIMO Detection (14-symbol OFDM slots vs. Sionna 2.2.1 on 16-core 9950X):**
@@ -40,18 +44,32 @@ Measured with `cargo run --release -- ldpc --iters 10 --scale 4` (and `--iters 5
 
 | 3GPP TS 38.212 5G NR Code | `Z_c` | Batch @ `Eb/N0` | `f32` Kernel (`Info` / `Coded`) | **`i8` Kernel (`Info` / `Coded`)** | **`i8` PCIe Wall (`Coded`)** | Verified BLER |
 |---|---:|---|---:|---:|---:|---:|
-| **BG2** `K=240, N=480, R=1/2` | `30` | `32,768` @ 3.0 dB | **`0.43 ms` (`18.50 / 37.00 Gbps`)** | **`0.43 ms` (`18.21 / 36.42 Gbps`)** | **`9.98 Gbps`** | `0.02%` |
-| **BG2** `K=640, N=1280, R=1/2` | `72` | `16,384` @ 2.5 dB | `1.08 ms` (`9.69 / 19.39 Gbps`) | **`1.09 ms` (`9.61 / 19.22 Gbps`)** | **`7.26 Gbps`** (`8.10` @ 5it) | `0.02%` |
-| **BG1** `K=1920, N=2560, R=3/4` | `88` | `16,384` @ 3.8 dB | **`1.55 ms` (`20.26 / 27.01 Gbps`)** | **`1.58 ms` (`19.87 / 26.50 Gbps`)** | **`9.56 Gbps`** | **`0.00%`** |
-| **BG1** `K=4096, N=8192, R=1/2` | `192` | `8,192` @ 2.0 dB | `9.00 ms` (`3.73 / 7.46 Gbps`) | **`8.95 ms` (`3.75 / 7.50 Gbps`)** | **`5.59 Gbps`** | **`0.00%`** |
-| **BG1** `K=8448, N=25344, R=1/3` | `384` | `4,096` @ 1.5 dB | `11.45 ms` (`3.02 / 9.06 Gbps`) | **`10.39 ms` (`3.33 / 10.00 Gbps`)** | **`6.69 Gbps`** | **`0.00%`** |
-| **BG1** `K=8448, N=25344, R=1/3` *(5it)* | `384` | `2,048` @ 1.5 dB | `5.06 ms` (`3.42 / 10.26 Gbps`) | **`3.61 ms` (`4.80 / 14.39 Gbps`)** | **`7.42 Gbps`** | *(5-iter speed)* |
-| **BG1** `K=8448, N=16896, R=1/2` | `384` | `4,096` @ 2.0 dB | **`5.09 ms` (`6.79 / 13.59 Gbps`)** | **`5.15 ms` (`6.71 / 13.43 Gbps`)** | **`6.31 Gbps`** (`7.74` @ 5it) | **`0.00%`** |
-| **BG1** `K=8448, N=9504, R=8/9` | `384` | `8,192` @ 5.2 dB | **`2.19 ms` (`31.57 / 35.51 Gbps`)** | **`2.21 ms` (`31.35 / 35.26 Gbps`)** | **`9.82 Gbps`** | **`0.00%`** |
+| **BG2** `K=240, N=480, R=1/2` | `30` | `32,768` @ 3.0 dB | **`0.39 ms` (`20.30 / 40.59 Gbps`)** | **`0.40 ms` (`19.90 / 39.80 Gbps`)** | **`9.99 Gbps`** (`10.97` @ 5it) | `0.01%` |
+| **BG2** `K=640, N=1280, R=1/2` | `72` | `16,384` @ 2.5 dB | `1.02 ms` (`10.31 / 20.62 Gbps`) | **`1.02 ms` (`10.28 / 20.56 Gbps`)** | **`8.35 Gbps`** (`8.97` @ 5it) | `0.01%` |
+| **BG1** `K=1920, N=2560, R=3/4` | `88` | `16,384` @ 3.8 dB | **`1.56 ms` (`20.17 / 26.89 Gbps`)** | **`1.56 ms` (`20.15 / 26.87 Gbps`)** | **`9.13 Gbps`** | **`0.00%`** |
+| **BG1** `K=4096, N=8192, R=1/2` | `192` | `8,192` @ 2.0 dB | `6.67 ms` (`5.03 / 10.06 Gbps`) | **`6.50 ms` (`5.17 / 10.33 Gbps`)** | **`5.20 Gbps`** (`6.02` @ 5it) | **`0.00%`** |
+| **BG1** `K=8448, N=25344, R=1/3` | `384` | `4,096` @ 1.5 dB | `8.66 ms` (`4.00 / 11.99 Gbps`) | **`7.72 ms` (`4.48 / 13.44 Gbps`)** | **`6.41 Gbps`** | **`0.00%`** |
+| **BG1** `K=8448, N=25344, R=1/3` *(5it)* | `384` | `2,048` @ 1.5 dB | `5.02 ms` (`3.45 / 10.35 Gbps`) | **`3.60 ms` (`4.80 / 14.40 Gbps`)** | **`7.60 Gbps`** | *(5-iter speed)* |
+| **BG1** `K=8448, N=16896, R=1/2` | `384` | `4,096` @ 2.0 dB | **`4.91 ms` (`7.05 / 14.10 Gbps`)** | **`5.17 ms` (`6.70 / 13.40 Gbps`)** | **`6.46 Gbps`** (`7.19` @ 5it) | **`0.00%`** |
+| **BG1** `K=8448, N=9504, R=8/9` | `384` | `8,192` @ 5.2 dB | **`2.20 ms` (`31.47 / 35.40 Gbps`)** | **`2.19 ms` (`31.58 / 35.53 Gbps`)** | **`9.46 Gbps`** | **`0.00%`** |
 
 **Published GPU & CPU SOTA context:**
-- **vs. RTX 4090 CUDA SOTA (Liu & Zhao, *EURASIP JASP* 2024):** On the exact `(26112, 8448)` BG1 5-iteration benchmark, Liu & Zhao report `27.63 Gbps` GPU / `8.02 Gbps` PCIe wall on a 128-SM RTX 4090 (`215.9 Mbps/SM`). Our portable zero-CUDA WGSL kernel hits `14.39 Gbps` transmitted (`14.83 Gbps` full 26,112-bit mother code) on a 64-CU RX 9070 XT = **`231.7 Mbps/CU` (`+7.3%` faster per compute unit than RTX 4090 CUDA!)** and up to **`9.82 - 10.01 Gbps` coded end-to-end over PCIe** on a $599 GPU.
+- **vs. RTX 4090 CUDA SOTA (Liu & Zhao, *EURASIP JASP* 2024):** On the exact `(26112, 8448)` BG1 5-iteration benchmark, Liu & Zhao report `27.63 Gbps` GPU / `8.02 Gbps` PCIe wall on a 128-SM RTX 4090 (`215.9 Mbps/SM`). Our portable zero-CUDA WGSL kernel hits `14.40 Gbps` transmitted (`14.84 Gbps` full 26,112-bit mother code) on a 64-CU RX 9070 XT = **`231.8 Mbps/CU` (`+7.4%` faster per compute unit than RTX 4090 CUDA!)** and up to **`9.99 - 10.97 Gbps` coded end-to-end over PCIe** on a $599 GPU.
 - **vs. 16-core Xeon AVX-512 (`srsRAN` / `AFF3CT` / FlexRAN at `1.5 - 5.0 Gbps`):** **`6x - 10x` higher GPU throughput** while freeing all host CPU cores.
+
+#### Real-Time Single-Slot Latency (1-32 Code Blocks, 5G NR / OAI `ldpctest` Workload)
+
+Real-time 5G NR base stations (30 kHz SCS, `500 us` slot) process **1 to 32 code blocks per slot** rather than multi-thousand-CB batches. Measured with `cargo run --release -- ldpc --slot-latency` (50 consecutive synchronous C ABI calls, zero-copy `MAPPABLE_PRIMARY_BUFFERS` + `Pk1Par2` dual-row parallel execution + chromatic-optimal single-punctured-first scheduling, `max_iters=12, alpha=0.75`, Windows WDDM Vulkan):
+
+| 3GPP TS 38.212 5G NR Code | `Z_c` | CBs / Slot | GPU Kernel (`TIMESTAMP`) | **End-to-End Wall p50** | Wall p95 | Wall Coded Rate | Verified BLER |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **BG2** `K=640, N=1280, R=1/2` | `72` | `1 / 8 / 32` | **`30.8 / 34.8 / 53.0 us`** | **`105.3 / 112.2 / 158.7 us`** | `152.8 / 153.0 / 190.3 us` | `0.26 Gbps` (32 CB) | **`0.00%`** |
+| **BG1** `K=4096, N=8192, R=1/2` | `192` | `1 / 8 / 32` | **`135.4 / 126.6 / 136.0 us`** | **`224.0 / 249.0 / 284.5 us`** | `259.0 / 296.8 / 350.7 us` | `0.92 Gbps` (32 CB) | **`0.00%`** |
+| **BG1** `K=8448, N=9504, R=8/9` | `384` | `1 / 8 / 32` | **`31.6 / 37.8 / 38.0 us`** | **`122.7 / 126.0 / 142.9 us`** | `172.0 / 206.6 / 223.5 us` | **`2.13 Gbps`** (32 CB) | **`0.00%`** |
+| **BG1** `K=8448, N=16896, R=1/2` | `384` | `1 / 8 / 32` | **`170.6 / 152.6 / 157.9 us`** | **`273.1 / 255.0 / 294.6 us`** | `373.0 / 325.3 / 394.9 us` | **`1.84 Gbps`** (32 CB) | **`0.00%`** |
+| **BG1** `K=8448, N=25344, R=1/3` | `384` | `1 / 16 / 32` | **`223.0 / 194.8 / 214.8 us`** | **`323.5 / 300.3 / 361.7 us`** | `419.2 / 352.1 / 421.2 us` | **`2.24 Gbps`** (32 CB) | **`0.00%`** |
+
+*(Note: `~75 - 90 us` of the `Wall p50` figure above is the Windows WDDM kernel submit/fence floor; on Linux `amdgpu` DRM used in production OAI gNBs, submit-to-fence overhead is typically `~15 - 25 us`, bringing single-slot `BG1 R=8/9` to `~55 - 65 us` and full 46-row `R=1/3` to `~215 - 245 us`.)*
 
 ### 2. Real 3GPP TS 38.212 5G NR BG1 & BG2 LDPC vs. Official NVIDIA Sionna 2.2.1
 
@@ -182,7 +200,7 @@ Measured on an **AMD Radeon RX 9070 XT (Vulkan)** with `1,024` independent chann
 - `shaders/slot_vamp_fast32.wgsl` & `shaders/slot_vamp_gpu.wgsl`: Channel-pinned 14-symbol bank-conflict-free LDS-GEMM VAMP & MMSE (`stride 33/65`), 2-barrier chunked 7-symbol reductions, 1-pass shifted PAM variance, per-stream oracle precision bound, fast clamped LLR output, uniform `workgroupUniformLoad` early exit, and eigenbasis ML objective guard.
 - `shaders/ep_fast32.wgsl` & `shaders/ep_gpu.wgsl`: Wave32 bank-conflict-free LDS Cholesky-EP (`9.6 KB` LDS caching `gamma_w * G`, Gauss-folded 1-barrier-per-step Cholesky with `inverseSqrt` delayed scaling, zero-division 1-barrier Fwd/Bwd sub, 2-level Block-Recursive `L^-1` inside the unused upper triangle & top-right block of `s_l`, 1-pass shifted PAM, uniform early exit) + 64-thread stride-65 variant (`32 < N <= 64`).
 - `shaders/ofdm_deinterleave.wgsl`: Zero-copy wideband OFDM subcarrier frequency deinterleaver on GPU.
-- `src/nr_ldpc_jit.rs`: JIT compile-time specialized 3GPP TS 38.212 5G NR BG1 & BG2 Layered QC-LDPC WGSL generator - unrolled protograph constants (zero `proto_u32` reads), VGPR-resident C2V & `l_ext` (zero `g_c2v` VRAM traffic, 4x-`i8` packed `l_ext` for `M_b > 26`), 1-shift dual-codeword `bitcast<u32>` sign packing in `vec2<f16>` (`Pk2`), Pass-1 `m1i`-free 3-op hardware `min`/`max`, graph-colored column-disjoint extension layers, unrolled zero-`oc` Iteration 0 + punctured-first `[1,0,2,3]` BG1 high-rate core ordering, `subgroupOr` early exit, `subgroupBallot` output bit packing, and zero-unpack `vamp_mimo_decode_nr_ldpc_i8_packed` C ABI (`shaders/ldpc_qc_layered*.wgsl` kept as generic fallbacks when `SHADER_F16` or `WG_SIZE >= Z` is unavailable).
+- `src/nr_ldpc_jit.rs`: JIT compile-time specialized 3GPP TS 38.212 5G NR BG1 & BG2 Layered QC-LDPC WGSL generator - unrolled protograph constants (zero `proto_u32` reads), VGPR-resident C2V & `l_ext` (zero `g_c2v` VRAM traffic, 4x-`i8` packed `l_ext` for `M_b > 26`), 1-shift dual-codeword `bitcast<u32>` sign packing in `vec2<f16>` (`Pk2`), `Pk1Par2` dual-row parallel execution (`2 * Z` threads/WG executing paired column-disjoint rows simultaneously across subgroup-uniform halves with zero `l_ext` quantization), Pass-1 `m1i`-free 3-op hardware `min`/`max`, chromatic-optimal single-punctured-first extension layer scheduling (`15` ext layers on BG1 `M_b=24`, `26` on `M_b=46` matching exact graph lower bounds), unrolled zero-`oc` Iteration 0 + punctured-first core ordering, `subgroupOr` early exit, `subgroupBallot` output bit packing, zero-copy `MAPPABLE_PRIMARY_BUFFERS` single-slot C ABI (`1..128 CBs`), and zero-unpack `vamp_mimo_decode_nr_ldpc_i8_packed` (`shaders/ldpc_qc_layered*.wgsl` kept as generic fallbacks when `SHADER_F16` or `WG_SIZE >= Z` is unavailable).
 - `shaders/ldpc_bp_fast640.wgsl` & `shaders/ldpc_bp_gpu.wgsl`: Arbitrary-sparse-graph Normalized Min-Sum LDPC BP (custom PCMs, Wi-Fi 7, DVB-S2X) with fused syndrome+check-node pass, single-pass `sign_mask: u32`, uniform early exit, and 32-bit bit-packed output.
 - `shaders/lanczos_trace.wgsl` & `shaders/cg_vamp_ml_gpu.wgsl`: Matrix-free 14-step Lanczos quadrature trace + Jacobi-PCG VAMP up to `N = 256` (`128x128` complex).
 
@@ -190,14 +208,14 @@ Measured on an **AMD Radeon RX 9070 XT (Vulkan)** with `1,024` independent chann
 
 ## Quick Start
 
-### 1. Build Native Engine & Run All 11 GPU Hardware Verification Tests
+### 1. Build Native Engine & Run All 12 GPU Hardware Verification Tests
 
 ```bash
 cargo test
 cargo build --release
 ```
 
-`cargo test` runs **11 real GPU hardware tests** verifying native Layered QC-LDPC (`f32` and `i8` across all pipeline tiers up to max-size `BG1 K=8448, Z=384` including odd batch tail lanes), bit-for-bit GPU vs. CPU parity on official 3GPP TS 38.212 5G NR BG1 & BG2 including `2*Z` punctured systematic bit recovery, GPU vs. CPU OFDM DMRS channel estimation (`< 1e-4` error + `> 2 dB` Wiener-LMMSE gain on 3GPP CDL-C), all 3 Jacobi eigensolver paths, Slot-MMSE/Slot-VAMP/Cholesky-EP/CG-VAMP parity, and the fused 3GPP CDL-C MU-MIMO PHY receiver.
+`cargo test` runs **12 real GPU hardware tests** verifying native Layered QC-LDPC (`f32` and `i8` across all pipeline tiers up to max-size `BG1 K=8448, Z=384`, odd batch tail lanes, plus `1 -> 32 -> 65 -> 1 CB` single-slot fastpath buffer growth and `Pk1Par2 <-> Pk2` mode switching), bit-for-bit GPU vs. CPU parity on official 3GPP TS 38.212 5G NR BG1 & BG2 including `2*Z` punctured systematic bit recovery, GPU vs. CPU OFDM DMRS channel estimation (`< 1e-4` error + `> 2 dB` Wiener-LMMSE gain on 3GPP CDL-C), all 3 Jacobi eigensolver paths, Slot-MMSE/Slot-VAMP/Cholesky-EP/CG-VAMP parity, and the fused 3GPP CDL-C MU-MIMO PHY receiver.
 
 ### 2. Install Python Package (`pip install`) & Run Benchmarks
 
@@ -245,7 +263,10 @@ mimo_block = GpuMimoPhySyncBlock(
 cargo run --release -- info
 
 # Native Multi-Gbps 3GPP TS 38.212 5G NR Layered QC-LDPC benchmark (BG2 & BG1 up to K=8448 Z=384, f32 & i8)
-cargo run --release -- ldpc --iters 10 --scale 2
+cargo run --release -- ldpc --iters 10 --scale 4
+
+# Real-time 5G NR single-slot latency benchmark (1..32 CBs per slot, GPU timestamps + p50/p95/p99 host wall)
+cargo run --release -- ldpc --slot-latency
 
 # Fused 3GPP TR 38.901 CDL-C MU-MIMO E2E PHY benchmark (with 1-core & all-core Rust CPU baseline)
 cargo run --release -- phy --profile cdl-c --modulation qam64 --m-rx 32 --n-tx 16 --ues 8 --slots 32 --snr-db 20.0
