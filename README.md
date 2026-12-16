@@ -22,7 +22,7 @@ Hardware-verified on an **AMD Radeon RX 9070 XT (Vulkan, zero CUDA)** against **
   - **Real-time 5G NR single-slot latency (`vamp-mimo ldpc --slot-latency`, 1 to 32 CBs per 0.5 ms slot, `0.00%` BLER on every case):**
     - **`23.0 - 41.9 us` GPU kernel** (`111 - 158 us` Windows WDDM wall p50) on **BG2 `K=640`** and **`26.1 - 33.6 us` GPU kernel** (`107 - 137 us` wall p50) on **BG1 `K=8448, R=8/9`** (`1..32 CBs`, **`2.22 Gbps`** wall).
     - **`75.7 - 89.6 us` GPU kernel** (`189 - 211 us` wall p50) on **BG1 `K=4096, R=1/2`**, **`96.2 - 104.6 us` GPU kernel** (`208 - 249 us` wall p50, **`2.17 Gbps`** wall) on **BG1 `K=8448, R=1/2`**, and **`154.7 - 179.7 us` GPU kernel** (`256 - 315 us` wall p50, **`2.57 Gbps`** wall) on full-46-row **BG1 `K=8448, R=1/3`** (`1..32 CBs`) - every `1..32 CB` slot finishes cleanly inside a `500 us` 30 kHz SCS slot budget even over Windows WDDM (~80 us submit floor vs ~15-25 us on Linux `amdgpu` DRM).
-  - **1-line Sionna drop-in `SionnaGpuLdpcDecoder(enc)`:** **`2,604.7x` faster wall time** than Sionna `boxplus-phi` (**`2,250.8x`** vs Sionna `minsum`) on **BG1 `K=4096, N=8192`** (`2.70 ms` wall vs `7,041.2 ms`, **`0.00%` BLER** vs `2.73%`), **`2,593.6x` faster** on max-size **BG1 `K=8448, N=16896` (`Z=384`)** (`2.75 ms` vs `7,141.4 ms`, **`2,340.8x`** vs `minsum`), and **`1,000x to 1,113x` faster** across **BG2 `K=240..640`** and **BG1 `K=1920 R=3/4`**.
+  - **1-line Sionna drop-in `SionnaGpuLdpcDecoder(enc)`:** **`3,047.0x` faster wall time** than Sionna `boxplus-phi` (**`2,684.7x`** vs Sionna `minsum`) on **BG1 `K=4096, N=8192`** (`2.48 ms` wall vs `7,571.3 ms`, **`0.00%` BLER** vs `2.73%`), **`2,937.2x` faster** on max-size **BG1 `K=8448, N=16896` (`Z=384`)** (`2.58 ms` vs `7,579.2 ms`, **`2,693.2x`** vs `minsum`), and **`884x to 1,339x` faster** across **BG2 `K=240..640`** and **BG1 `K=1920 R=3/4`**.
   - Built-in Rust `NrLdpcCode` (`src/nr_ldpc.rs`, official Tables 5.3.2-1/2/3) matches `sionna.phy.fec.ldpc.LDPC5GEncoder` **bit-for-bit (0/12,512 mismatches)** across BG1 & BG2 including exact `2*Z` systematic puncturing and zero-filler shortening.
 - **Soft-Output MIMO Detection (14-symbol OFDM slots vs. Sionna 2.2.1 on 16-core 9950X):**
   - **`Slot-VAMP`**: **`8.0x to 25.0x` faster wall time** than Sionna `LinearDetector("lmmse")` (`2.34 - 5.42 ms` vs `31.8 - 112.8 ms`) while beating LMMSE's BER/GMI, and **`64.3x to 137.5x` faster** than Sionna `EPDetector(10)` (`321 - 351 ms`).
@@ -40,6 +40,8 @@ Hardware-verified on an **AMD Radeon RX 9070 XT (Vulkan, zero CUDA)** against **
 ![Cross-Vendor GPU 5G NR PHY Benchmarks vs Sionna 2.2 and 32-Thread Ryzen 9 9950X](figures/phy_e2e_cdl.svg)
 
 ### 1. JIT-Specialized Multi-Tens-of-Gbps 3GPP TS 38.212 5G NR Layered QC-LDPC (`vamp-mimo ldpc`)
+
+![3GPP TS 38.212 5G NR QC-LDPC Single-Slot Latency and Peak Throughput](figures/nr_ldpc_slot_latency.svg)
 
 Measured with `cargo run --release -- ldpc --iters 10 --scale 4` (and `--iters 5 --scale 2` for fixed 5-iteration comparison) on **AMD Radeon RX 9070 XT (64 CUs, Vulkan, zero CUDA)** using hardware `TIMESTAMP_QUERY` kernel clocks (apples-to-apples with CUDA `cudaEventElapsedTime` / `nsys`) and zero-unpack packed `i8` PCIe end-to-end wall time (`decode_nr_ldpc_i8_packed`, incl. H2D + GPU + D2H):
 
@@ -78,11 +80,11 @@ Measured with `python -m vamp_mimo_gpu.benchmark_sionna_vs_gpu` on identical Sio
 
 | 3GPP TS 38.212 5G NR Code | `Z_c` | Batch @ `Eb/N0` | Sionna `boxplus-phi` (9950X) | Sionna `minsum` (9950X) | **`SionnaGpuLdpcDecoder` (RX 9070 XT wall)** | Wall Speedup vs. Sionna |
 |---|---:|---|---:|---:|---:|---:|
-| **BG2** `K=240, N=480, R=1/2` | `30` | `2,048` @ 3.0 dB | 1,555.6 ms (`0.00%`) | 1,447.4 ms (`0.20%`) | **1.56 ms** (`0.00%`, `316 Mbps` info) | **999.8x** (`boxplus`) / **930.3x** (`minsum`) |
-| **BG2** `K=640, N=1280, R=1/2` | `72` | `1,024` @ 2.5 dB | 2,132.5 ms (`0.00%`) | 2,035.3 ms (`0.78%`) | **1.92 ms** (`0.00%`, `342 Mbps` info) | **1,113.2x** (`boxplus`) / **1,062.4x** (`minsum`) |
-| **BG1** `K=1920, N=2560, R=3/4` | `88` | `512` @ 3.8 dB | 2,060.6 ms (`0.00%`) | 1,886.3 ms (`0.00%`) | **1.95 ms** (`0.00%`, `504 Mbps` info) | **1,057.2x** (`boxplus`) / **967.8x** (`minsum`) |
-| **BG1** `K=4096, N=8192, R=1/2` | `192` | `256` @ 2.0 dB | 7,041.2 ms (`0.00%`) | 6,084.7 ms (`2.73%`) | **2.70 ms** (`0.00%`, `388 Mbps` info) | **2,604.7x** (`boxplus`) / **2,250.8x** (`minsum`) |
-| **BG1** `K=8448, N=16896, R=1/2` | `384` | `128` @ 2.0 dB | 7,141.4 ms (`0.00%`) | 6,445.1 ms (`2.34%`) | **2.75 ms** (`0.00%`, `393 Mbps` info) | **2,593.6x** (`boxplus`) / **2,340.8x** (`minsum`) |
+| **BG2** `K=240, N=480, R=1/2` | `30` | `2,048` @ 3.0 dB | 1,720.0 ms (`0.00%`) | 1,482.2 ms (`0.20%`) | **1.95 ms** (`0.00%`, `253 Mbps` info) | **883.8x** (`boxplus`) / **761.6x** (`minsum`) |
+| **BG2** `K=640, N=1280, R=1/2` | `72` | `1,024` @ 2.5 dB | 2,251.2 ms (`0.00%`) | 2,223.8 ms (`0.78%`) | **1.68 ms** (`0.00%`, `390 Mbps` info) | **1,338.6x** (`boxplus`) / **1,322.4x** (`minsum`) |
+| **BG1** `K=1920, N=2560, R=3/4` | `88` | `512` @ 3.8 dB | 2,156.4 ms (`0.00%`) | 2,016.7 ms (`0.00%`) | **2.04 ms** (`0.00%`, `481 Mbps` info) | **1,055.7x** (`boxplus`) / **987.3x** (`minsum`) |
+| **BG1** `K=4096, N=8192, R=1/2` | `192` | `256` @ 2.0 dB | 7,571.3 ms (`0.00%`) | 6,671.0 ms (`2.73%`) | **2.48 ms** (`0.00%`, `422 Mbps` info) | **3,047.0x** (`boxplus`) / **2,684.7x** (`minsum`) |
+| **BG1** `K=8448, N=16896, R=1/2` | `384` | `128` @ 2.0 dB | 7,579.2 ms (`0.00%`) | 6,949.4 ms (`2.34%`) | **2.58 ms** (`0.00%`, `419 Mbps` info) | **2,937.2x** (`boxplus`) / **2,693.2x** (`minsum`) |
 
 ### 3. Soft-Output MIMO Detection vs. Official NVIDIA Sionna 2.2.1 (16-Core Ryzen 9 9950X)
 
@@ -238,7 +240,7 @@ python -m vamp_mimo_gpu.gnuradio_block
 
 ### 3. 1-Line Drop-In NVIDIA Sionna & GNU Radio Usage
 
-**1-Line NVIDIA Sionna 5G NR BG1/BG2 GPU LDPC Drop-In (`1,000x - 2,605x` wall speedup on RX 9070 XT vs 16-core 9950X):**
+**1-Line NVIDIA Sionna 5G NR BG1/BG2 GPU LDPC Drop-In (`884x - 3,047x` wall speedup on RX 9070 XT vs 16-core 9950X):**
 ```python
 from sionna.phy.fec.ldpc import LDPC5GEncoder
 from vamp_mimo_gpu.sionna import SionnaGpuLdpcDecoder, SionnaGpuMimoDetector, SionnaGpuChannelEstimator

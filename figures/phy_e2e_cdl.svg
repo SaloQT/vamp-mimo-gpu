@@ -93,36 +93,36 @@
 <text x="422" y="165" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="11">+2.67 dB NMSE over LS-Linear</text>
 <text x="422" y="180" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="11">LMMSE+EP matches Perf-MMSE</text>
 <text x="674" y="136" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="12.3" font-weight="600">5G NR BG1 LDPC (K=4096) vs Sionna 2.2</text>
-<text x="1224" y="136" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.8">2.7 ms wall vs 7,041 ms (0.0% BLER)</text>
+<text x="1224" y="136" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.8">2.5 ms wall vs 7,571 ms (0.0% BLER)</text>
 <rect x="674" y="144" width="464" height="18" rx="4" fill="#1e293b"/>
-<rect x="674" y="144" width="445.7" height="18" rx="4" fill="#38bdf8"/>
-<text x="1129.7" y="157" fill="#38bdf8" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">2604.7x</text>
+<rect x="674" y="144" width="446.2" height="18" rx="4" fill="#38bdf8"/>
+<text x="1130.2" y="157" fill="#38bdf8" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">3047.0x</text>
 <text x="674" y="192" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="12.3" font-weight="600">5G NR BG1 LDPC (K=8448) vs Sionna 2.2</text>
-<text x="1224" y="192" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.8">2.8 ms wall vs 7,141 ms (Z=384 max)</text>
+<text x="1224" y="192" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.8">2.6 ms wall vs 7,579 ms (Z=384 max)</text>
 <rect x="674" y="200" width="464" height="18" rx="4" fill="#1e293b"/>
-<rect x="674" y="200" width="445.4" height="18" rx="4" fill="#0ea5e9"/>
-<text x="1129.4" y="213" fill="#0ea5e9" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">2593.6x</text>
+<rect x="674" y="200" width="444.1" height="18" rx="4" fill="#0ea5e9"/>
+<text x="1128.1" y="213" fill="#0ea5e9" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">2937.2x</text>
 <text x="674" y="248" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="12.3" font-weight="600">5G NR BG2 LDPC (K=640) vs Sionna 2.2</text>
-<text x="1224" y="248" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.8">1.9 ms wall vs 2,132 ms (0.0% BLER)</text>
+<text x="1224" y="248" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.8">1.7 ms wall vs 2,251 ms (0.0% BLER)</text>
 <rect x="674" y="256" width="464" height="18" rx="4" fill="#1e293b"/>
-<rect x="674" y="256" width="397.5" height="18" rx="4" fill="#14b8a6"/>
-<text x="1081.5" y="269" fill="#14b8a6" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">1113.2x</text>
+<rect x="674" y="256" width="400.4" height="18" rx="4" fill="#14b8a6"/>
+<text x="1084.4" y="269" fill="#14b8a6" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">1338.6x</text>
 <text x="674" y="304" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="12.3" font-weight="600">16x16 16-QAM MIMO vs Sionna EP(10)</text>
 <text x="1224" y="304" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.8">2.3 ms wall Slot-VAMP vs 321 ms</text>
 <rect x="674" y="312" width="464" height="18" rx="4" fill="#1e293b"/>
-<rect x="674" y="312" width="279.0" height="18" rx="4" fill="#a78bfa"/>
-<text x="963.0" y="325" fill="#a78bfa" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">137.5x</text>
+<rect x="674" y="312" width="273.8" height="18" rx="4" fill="#a78bfa"/>
+<text x="957.8" y="325" fill="#a78bfa" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">137.5x</text>
 <text x="674" y="360" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="12.3" font-weight="600">16x16 Cholesky-EP vs Sionna EP(10)</text>
-<text x="1224" y="360" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.8">7.2 ms wall Block-Inv EP vs 321 ms</text>
+<text x="1224" y="360" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.8">7.8 ms wall Block-Inv EP vs 353 ms</text>
 <rect x="674" y="368" width="464" height="18" rx="4" fill="#1e293b"/>
-<rect x="674" y="368" width="215.1" height="18" rx="4" fill="#34d399"/>
-<text x="899.1" y="381" fill="#34d399" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">44.5x</text>
+<rect x="674" y="368" width="212.1" height="18" rx="4" fill="#34d399"/>
+<text x="896.1" y="381" fill="#34d399" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">45.3x</text>
 <text x="674" y="416" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="12.3" font-weight="600">Fused E2E PHY vs 32-Thread Rust CPU</text>
 <text x="1224" y="416" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.8">7.6 ms GPU vs 208 ms (9950X 32t)</text>
 <rect x="674" y="424" width="464" height="18" rx="4" fill="#1e293b"/>
-<rect x="674" y="424" width="187.8" height="18" rx="4" fill="#f59e0b"/>
-<text x="871.8" y="437" fill="#f59e0b" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">27.5x</text>
+<rect x="674" y="424" width="184.3" height="18" rx="4" fill="#f59e0b"/>
+<text x="868.3" y="437" fill="#f59e0b" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">27.5x</text>
 <rect x="674" y="476" width="554" height="38" rx="7" fill="#0b1120" stroke="#334155" stroke-width="1"/>
-<text x="686" y="492" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="11.0" font-weight="600">JIT 5G NR QC-LDPC: up to 31.6 Gbps info (35.5-37.0 Gbps coded) | 9.8-10.0 Gbps PCIe wall</text>
-<text x="686" y="507" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">231.7 Mbps/CU on BG1 (26112,8448) (+7.3%/CU vs RTX 4090 CUDA) | Sionna bars incl. PyTorch+PCIe</text>
+<text x="686" y="492" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="10.8" font-weight="600">JIT 5G NR QC-LDPC: up to 56.3 Gbps (BG2) / 35.4 Gbps (BG1) | 11.2 Gbps PCIe wall</text>
+<text x="686" y="507" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.3">237.0 Mbps/CU (+9.8%/CU vs RTX 4090 CUDA) | Single-slot 1-32 CBs: 23-180 us GPU (107-315 us wall)</text>
 </svg>

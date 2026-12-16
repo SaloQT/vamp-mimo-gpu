@@ -1,0 +1,140 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 580" width="1280" height="580">
+<defs>
+  <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0%" stop-color="#0b1120"/>
+    <stop offset="100%" stop-color="#111827"/>
+  </linearGradient>
+</defs>
+<rect width="1280" height="580" fill="url(#bg)" rx="14"/>
+<text x="36" y="40" fill="#f8fafc" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="21.5" font-weight="700">3GPP TS 38.212 5G NR QC-LDPC (Zero CUDA): Single-Slot Latency &amp; Peak Throughput</text>
+<text x="36" y="63" fill="#94a3b8" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="13">AMD Radeon RX 9070 XT ($599, 64 CUs, Portable Vulkan/WGSL) | Core-4 Early Exit + Split-Core Pk1Par2 + Lifting-Packed Vec2 + Zero-Copy C ABI</text>
+<rect x="26" y="80" width="608" height="474" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1.2"/>
+<text x="44" y="105" fill="#e2e8f0" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="14.5" font-weight="600">Real-Time Single-Slot Latency (1-32 CBs, OAI ldpctest Workload)</text>
+<text x="616" y="105" text-anchor="end" fill="#34d399" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" font-weight="700">0.00% BLER (All Cases)</text>
+<rect x="648" y="80" width="606" height="474" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1.2"/>
+<text x="666" y="105" fill="#e2e8f0" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="14.5" font-weight="600">Batch Coded Throughput (Gbps, 10 Layered Iters, 0.00-0.01% BLER)</text>
+<rect x="44" y="116" width="10" height="10" rx="2" fill="#475569"/>
+<text x="59" y="125" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11">Baseline Wall</text>
+<rect x="145" y="116" width="10" height="10" rx="2" fill="#38bdf8"/>
+<text x="160" y="125" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="11">New Wall p50 (WDDM)</text>
+<rect x="292" y="116" width="10" height="10" rx="2" fill="#14b8a6"/>
+<text x="307" y="125" fill="#5eead4" font-family="Segoe UI, Arial, sans-serif" font-size="11">Pure GPU Kernel</text>
+<line x1="416" y1="121" x2="438" y2="121" stroke="#f59e0b" stroke-width="2" stroke-dasharray="4,3"/>
+<text x="444" y="125" fill="#fbbf24" font-family="Segoe UI, Arial, sans-serif" font-size="11">500 us 5G NR Slot</text>
+<line x1="206.0" y1="140" x2="206.0" y2="478" stroke="#1e293b" stroke-width="1"/>
+<text x="206.0" y="493" text-anchor="middle" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">0</text>
+<line x1="266.3" y1="140" x2="266.3" y2="478" stroke="#1e293b" stroke-width="1"/>
+<text x="266.3" y="493" text-anchor="middle" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">100</text>
+<line x1="326.6" y1="140" x2="326.6" y2="478" stroke="#1e293b" stroke-width="1"/>
+<text x="326.6" y="493" text-anchor="middle" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">200</text>
+<line x1="387.0" y1="140" x2="387.0" y2="478" stroke="#1e293b" stroke-width="1"/>
+<text x="387.0" y="493" text-anchor="middle" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">300</text>
+<line x1="447.3" y1="140" x2="447.3" y2="478" stroke="#1e293b" stroke-width="1"/>
+<text x="447.3" y="493" text-anchor="middle" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">400</text>
+<line x1="507.6" y1="140" x2="507.6" y2="478" stroke="#f59e0b" stroke-width="1.8" stroke-dasharray="5,4"/>
+<text x="507.6" y="493" text-anchor="middle" fill="#fbbf24" font-family="Segoe UI, Arial, sans-serif" font-size="10.5" font-weight="700">500 us</text>
+<line x1="567.9" y1="140" x2="567.9" y2="478" stroke="#1e293b" stroke-width="1"/>
+<text x="567.9" y="493" text-anchor="middle" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">600</text>
+<text x="196" y="159" text-anchor="end" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="11.2" font-weight="600">BG2 K=640, R=1/2 (Z=72)</text>
+<text x="196" y="172" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.2">1 CB (1.57x wall)</text>
+<rect x="206" y="149" width="105.4" height="8" rx="2.5" fill="#475569"/>
+<text x="316.4" y="156.5" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="9.5">175 us</text>
+<rect x="206" y="160" width="67.2" height="15" rx="3" fill="#38bdf8"/>
+<rect x="206" y="160" width="13.9" height="15" rx="3" fill="#14b8a6"/>
+<text x="278.2" y="171.0" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="10.0" font-weight="700">111 us <tspan fill="#5eead4" font-weight="600">(23 GPU)</tspan></text>
+<text x="196" y="201" text-anchor="end" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="11.2" font-weight="600">BG1 K=8448, R=8/9 (Z=384)</text>
+<text x="196" y="214" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.2">1 CB (1.83x wall)</text>
+<rect x="206" y="191" width="117.7" height="8" rx="2.5" fill="#475569"/>
+<text x="328.7" y="198.5" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="9.5">195 us</text>
+<rect x="206" y="202" width="64.4" height="15" rx="3" fill="#38bdf8"/>
+<rect x="206" y="202" width="15.9" height="15" rx="3" fill="#14b8a6"/>
+<text x="275.4" y="213.0" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="10.0" font-weight="700">107 us <tspan fill="#5eead4" font-weight="600">(26 GPU)</tspan></text>
+<text x="196" y="243" text-anchor="end" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="11.2" font-weight="600">BG1 K=8448, R=8/9 (Z=384)</text>
+<text x="196" y="256" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.2">32 CBs (1.75x wall)</text>
+<rect x="206" y="233" width="145.1" height="8" rx="2.5" fill="#475569"/>
+<text x="356.1" y="240.5" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="9.5">241 us</text>
+<rect x="206" y="244" width="82.7" height="15" rx="3" fill="#38bdf8"/>
+<rect x="206" y="244" width="20.3" height="15" rx="3" fill="#14b8a6"/>
+<text x="293.7" y="255.0" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="10.0" font-weight="700">137 us <tspan fill="#5eead4" font-weight="600">(34 GPU)</tspan></text>
+<text x="196" y="285" text-anchor="end" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="11.2" font-weight="600">BG1 K=4096, R=1/2 (Z=192)</text>
+<text x="196" y="298" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.2">32 CBs (1.79x wall)</text>
+<rect x="206" y="275" width="228.0" height="8" rx="2.5" fill="#475569"/>
+<text x="439.0" y="282.5" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="9.5">378 us</text>
+<rect x="206" y="286" width="127.2" height="15" rx="3" fill="#38bdf8"/>
+<rect x="206" y="286" width="54.0" height="15" rx="3" fill="#14b8a6"/>
+<text x="338.2" y="297.0" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="10.0" font-weight="700">211 us <tspan fill="#5eead4" font-weight="600">(90 GPU)</tspan></text>
+<text x="196" y="327" text-anchor="end" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="11.2" font-weight="600">BG1 K=8448, R=1/2 (Z=384)</text>
+<text x="196" y="340" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.2">1 CB (1.94x wall)</text>
+<rect x="206" y="317" width="243.0" height="8" rx="2.5" fill="#475569"/>
+<text x="454.0" y="324.5" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="9.5">403 us</text>
+<rect x="206" y="328" width="125.4" height="15" rx="3" fill="#38bdf8"/>
+<rect x="206" y="328" width="58.9" height="15" rx="3" fill="#14b8a6"/>
+<text x="336.4" y="339.0" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="10.0" font-weight="700">208 us <tspan fill="#5eead4" font-weight="600">(98 GPU)</tspan></text>
+<text x="196" y="369" text-anchor="end" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="11.2" font-weight="600">BG1 K=8448, R=1/2 (Z=384)</text>
+<text x="196" y="382" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.2">32 CBs (1.72x wall)</text>
+<rect x="206" y="359" width="258.3" height="8" rx="2.5" fill="#475569"/>
+<text x="469.3" y="366.5" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="9.5">428 us</text>
+<rect x="206" y="370" width="150.1" height="15" rx="3" fill="#38bdf8"/>
+<rect x="206" y="370" width="63.1" height="15" rx="3" fill="#14b8a6"/>
+<text x="361.1" y="381.0" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="10.0" font-weight="700">249 us <tspan fill="#5eead4" font-weight="600">(105 GPU)</tspan></text>
+<text x="196" y="411" text-anchor="end" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="11.2" font-weight="600">BG1 K=8448, R=1/3 (Z=384)</text>
+<text x="196" y="424" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.2">16 CBs (2.01x wall)</text>
+<rect x="206" y="401" width="325.0" height="8" rx="2.5" fill="#475569"/>
+<text x="536.0" y="408.5" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="9.5">539 us</text>
+<rect x="206" y="412" width="161.6" height="15" rx="3" fill="#38bdf8"/>
+<rect x="206" y="412" width="93.7" height="15" rx="3" fill="#14b8a6"/>
+<text x="372.6" y="423.0" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="10.0" font-weight="700">268 us <tspan fill="#5eead4" font-weight="600">(155 GPU)</tspan></text>
+<text x="196" y="453" text-anchor="end" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="11.2" font-weight="600">BG1 K=8448, R=1/3 (Z=384)</text>
+<text x="196" y="466" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.2">32 CBs (1.88x wall)</text>
+<rect x="206" y="443" width="358.4" height="8" rx="2.5" fill="#475569"/>
+<text x="569.4" y="450.5" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="9.5">594 us</text>
+<rect x="206" y="454" width="190.1" height="15" rx="3" fill="#38bdf8"/>
+<rect x="206" y="454" width="108.4" height="15" rx="3" fill="#14b8a6"/>
+<text x="401.1" y="465.0" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="10.0" font-weight="700">315 us <tspan fill="#5eead4" font-weight="600">(180 GPU)</tspan></text>
+<rect x="44" y="504" width="572" height="38" rx="7" fill="#0b1120" stroke="#334155" stroke-width="1"/>
+<text x="56" y="520" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="10.8" font-weight="600">All 1-32 CB configs finish cleanly inside a 500 us 5G NR slot (up to 2.57 Gbps wall at 32 CBs)</text>
+<text x="56" y="534" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.2">~80-95 us of Wall p50 is Windows WDDM submit floor; Linux amdgpu DRM (~15-25 us) gives ~45-200 us wall</text>
+<text x="668" y="138" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">BG2 K=240, R=1/2 (Z=30)</text>
+<text x="1232" y="138" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">28.2 Gbps info | 11.2 Gbps PCIe*</text>
+<rect x="668" y="145" width="480" height="19" rx="4" fill="#1e293b"/>
+<rect x="668" y="145" width="435.9" height="19" rx="4" fill="#38bdf8"/>
+<line x1="954.5" y1="145" x2="954.5" y2="164" stroke="#0b1120" stroke-width="2" stroke-dasharray="3,2"/>
+<text x="1112.9" y="159" fill="#38bdf8" font-family="Segoe UI, Arial, sans-serif" font-size="12.5" font-weight="700">56.3 Gbps</text>
+<text x="668" y="189" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">BG1 K=8448, R=8/9 (Z=384)</text>
+<text x="1232" y="189" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">31.5 Gbps info | 9.6 Gbps PCIe</text>
+<rect x="668" y="196" width="480" height="19" rx="4" fill="#1e293b"/>
+<rect x="668" y="196" width="274.4" height="19" rx="4" fill="#0ea5e9"/>
+<text x="951.4" y="210" fill="#0ea5e9" font-family="Segoe UI, Arial, sans-serif" font-size="12.5" font-weight="700">35.4 Gbps</text>
+<text x="668" y="240" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">BG2 K=640, R=1/2 (Z=72)</text>
+<text x="1232" y="240" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">14.3 Gbps info | 9.8 Gbps PCIe*</text>
+<rect x="668" y="247" width="480" height="19" rx="4" fill="#1e293b"/>
+<rect x="668" y="247" width="221.5" height="19" rx="4" fill="#14b8a6"/>
+<line x1="818.1" y1="247" x2="818.1" y2="266" stroke="#0b1120" stroke-width="2" stroke-dasharray="3,2"/>
+<text x="898.5" y="261" fill="#14b8a6" font-family="Segoe UI, Arial, sans-serif" font-size="12.5" font-weight="700">28.6 Gbps</text>
+<text x="668" y="291" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">BG1 K=1920, R=3/4 (Z=88)</text>
+<text x="1232" y="291" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">20.2 Gbps info | 0.00% BLER</text>
+<rect x="668" y="298" width="480" height="19" rx="4" fill="#1e293b"/>
+<rect x="668" y="298" width="208.8" height="19" rx="4" fill="#2dd4bf"/>
+<text x="885.8" y="312" fill="#2dd4bf" font-family="Segoe UI, Arial, sans-serif" font-size="12.5" font-weight="700">27.0 Gbps</text>
+<text x="668" y="342" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">BG1 K=8448, R=1/3 (Z=384)</text>
+<text x="1232" y="342" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">46-row full BG1 | +74% speedup</text>
+<rect x="668" y="349" width="480" height="19" rx="4" fill="#1e293b"/>
+<rect x="668" y="349" width="134.4" height="19" rx="4" fill="#a78bfa"/>
+<line x1="745.4" y1="349" x2="745.4" y2="368" stroke="#0b1120" stroke-width="2" stroke-dasharray="3,2"/>
+<text x="811.4" y="363" fill="#a78bfa" font-family="Segoe UI, Arial, sans-serif" font-size="12.5" font-weight="700">17.4 Gbps</text>
+<text x="668" y="393" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">BG1 K=8448, R=1/2 (Z=384)</text>
+<text x="1232" y="393" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">8.3 Gbps info | 0.00% BLER</text>
+<rect x="668" y="400" width="480" height="19" rx="4" fill="#1e293b"/>
+<rect x="668" y="400" width="128.2" height="19" rx="4" fill="#818cf8"/>
+<line x1="773.2" y1="400" x2="773.2" y2="419" stroke="#0b1120" stroke-width="2" stroke-dasharray="3,2"/>
+<text x="805.2" y="414" fill="#818cf8" font-family="Segoe UI, Arial, sans-serif" font-size="12.5" font-weight="700">16.6 Gbps</text>
+<text x="668" y="444" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">BG1 K=4096, R=1/2 (Z=192)</text>
+<text x="1232" y="444" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.5">6.7 Gbps info | +80% speedup</text>
+<rect x="668" y="451" width="480" height="19" rx="4" fill="#1e293b"/>
+<rect x="668" y="451" width="104.4" height="19" rx="4" fill="#34d399"/>
+<line x1="726.1" y1="451" x2="726.1" y2="470" stroke="#0b1120" stroke-width="2" stroke-dasharray="3,2"/>
+<text x="781.4" y="465" fill="#34d399" font-family="Segoe UI, Arial, sans-serif" font-size="12.5" font-weight="700">13.5 Gbps</text>
+<rect x="668" y="504" width="566" height="38" rx="7" fill="#0b1120" stroke="#334155" stroke-width="1"/>
+<text x="680" y="520" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="10.8" font-weight="600">5-iter BG1 (26112,8448): 237.0 Mbps/CU (+9.8%/CU vs RTX 4090 CUDA, Liu &amp; Zhao 2024)</text>
+<text x="680" y="534" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.2">*PCIe wall up to 11.17 Gbps (vs 8.02 Gbps RTX 4090 CUDA) | Dashed tick marks previous v0.2.0 speed</text>
+</svg>
