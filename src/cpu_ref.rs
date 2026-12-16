@@ -542,6 +542,168 @@ pub fn detect_vamp_ml_cpu(
     }
 }
 
+/// Exact f64 CPU reference for Expectation Propagation (Cespedes et al., IEEE TCOM 2014).
+pub fn detect_ep_cpu(
+    ch: &EigenChannel,
+    b_vec: &[f64],
+    y_norm_sq: f64,
+    sigma_w2: f64,
+    constellation: Constellation,
+    ep_iters: usize,
+    damping: f64,
+) -> CpuDetectResult {
+    let n = ch.n;
+    let syms = constellation.pam_symbols();
+    let pam = syms.len();
+    let gamma_w = 1.0 / sigma_w2.max(1e-12);
+    let beta_old = damping.clamp(0.0, 0.9);
+    let beta_new = 1.0 - beta_old;
+
+    let mut ep_lam = vec![1.0_f64; n];
+    let mut ep_gam = vec![0.0_f64; n];
+    let mut tcav = vec![0.0_f64; n];
+    let mut taucav = vec![1.0_f64; n];
+
+    let mut l_mat = vec![0.0_f64; n * n];
+    let mut rhs = vec![0.0_f64; n];
+    let mut mu = vec![0.0_f64; n];
+
+    for _it in 0..ep_iters {
+        // 1. Q = gamma_w * G + diag(ep_lam)
+        for r in 0..n {
+            for c in 0..n {
+                let mut v = gamma_w * ch.g[r * n + c];
+                if r == c {
+                    v += ep_lam[r];
+                }
+                l_mat[r * n + c] = v;
+            }
+            rhs[r] = gamma_w * b_vec[r] + ep_gam[r];
+        }
+
+        // 2. Cholesky Q = L L^T
+        for k in 0..n {
+            let lkk = l_mat[k * n + k].max(1e-12).sqrt();
+            l_mat[k * n + k] = lkk;
+            let inv_lkk = 1.0 / lkk;
+            for i in (k + 1)..n {
+                l_mat[i * n + k] *= inv_lkk;
+            }
+            for i in (k + 1)..n {
+                let lik = l_mat[i * n + k];
+                for j in (k + 1)..=i {
+                    l_mat[i * n + j] -= lik * l_mat[j * n + k];
+                }
+            }
+        }
+
+        // 3. Forward & backward solve
+        for k in 0..n {
+            rhs[k] /= l_mat[k * n + k];
+            let yk = rhs[k];
+            for i in (k + 1)..n {
+                rhs[i] -= l_mat[i * n + k] * yk;
+            }
+        }
+        for rk in 0..n {
+            let k = n - 1 - rk;
+            mu[k] = rhs[k] / l_mat[k * n + k];
+            let mk = mu[k];
+            for i in 0..k {
+                rhs[i] -= l_mat[k * n + i] * mk;
+            }
+        }
+
+        // 4. In-place L -> L^-1
+        let mut row_tmp = vec![0.0_f64; n];
+        for i in 0..n {
+            let lii = l_mat[i * n + i];
+            for j in 0..i {
+                let mut s = 0.0;
+                for k in j..i {
+                    s += l_mat[i * n + k] * l_mat[k * n + j];
+                }
+                row_tmp[j] = -s / lii;
+            }
+            l_mat[i * n..(i * n + i)].copy_from_slice(&row_tmp[..i]);
+            l_mat[i * n + i] = 1.0 / lii;
+        }
+
+        // 5. Per-stream cavity + discrete PAM moment matching
+        for j in 0..n {
+            let mut sig2 = 0.0;
+            for i in j..n {
+                let v = l_mat[i * n + j];
+                sig2 += v * v;
+            }
+            let inv_sig2 = 1.0 / sig2.max(1e-7);
+            let tau_c = (inv_sig2 - ep_lam[j]).max(1e-5);
+            let t_c = (mu[j] * inv_sig2 - ep_gam[j]) / tau_c;
+            tcav[j] = t_c;
+            taucav[j] = tau_c;
+
+            let mut max_lp = f64::NEG_INFINITY;
+            for &sym in syms {
+                let d = t_c - sym;
+                max_lp = max_lp.max(-0.5 * tau_c * d * d);
+            }
+            let mut w_sum = 0.0;
+            let mut mean_num = 0.0;
+            for &sym in syms {
+                let d = t_c - sym;
+                let w = (-0.5 * tau_c * d * d - max_lp).exp();
+                w_sum += w;
+                mean_num += w * sym;
+            }
+            let inv_w = 1.0 / w_sum.max(1e-30);
+            let mu_p = mean_num * inv_w;
+            let mut var_p = 0.0;
+            for &sym in syms {
+                let d = t_c - sym;
+                let w = (-0.5 * tau_c * d * d - max_lp).exp();
+                let dm = sym - mu_p;
+                var_p += (w * inv_w) * dm * dm;
+            }
+            let dmin2 = match constellation {
+                Constellation::Bpsk | Constellation::Qpsk => 4.0,
+                Constellation::Qam16 => 0.8,
+                Constellation::Qam64 => 4.0 / 21.0,
+                Constellation::Qam256 => 4.0 / 85.0,
+            };
+            let vp_safe = var_p.max(0.035 * dmin2);
+            let lam_new = (1.0 / vp_safe) - tau_c;
+            let gam_new = (mu_p / vp_safe) - t_c * tau_c;
+            if lam_new > 1e-5 {
+                let lc = lam_new.min(2000.0);
+                let scale = lc / lam_new;
+                ep_lam[j] = beta_new * lc + beta_old * ep_lam[j];
+                ep_gam[j] = beta_new * (gam_new * scale) + beta_old * ep_gam[j];
+            }
+        }
+    }
+
+    let mut logp = vec![0.0_f64; n * pam];
+    let mut hard_syms = Vec::with_capacity(n);
+    let mut bits = Vec::with_capacity(n * constellation.bits_per_real());
+    for j in 0..n {
+        for (a, &sym) in syms.iter().enumerate() {
+            let d = tcav[j] - sym;
+            logp[j * pam + a] = -0.5 * taucav[j] * d * d;
+        }
+        let idx = constellation.nearest_idx(tcav[j]);
+        hard_syms.push(syms[idx]);
+        constellation.idx_to_bits(idx, &mut bits);
+    }
+    let llrs = bit_llrs_from_symbol_logp(&logp, n, constellation, 20.0);
+    let res_sq = quad_residual(&ch.g, b_vec, y_norm_sq, &hard_syms);
+    CpuDetectResult {
+        symbols: hard_syms,
+        bits,
+        llrs,
+        residual_sq: res_sq,
+    }
+}
+
 fn coord_descent(
     g: &[f64],
     diag_g: &[f64],

@@ -20,7 +20,9 @@ typedef struct VampMimoHandle VampMimoHandle;
 
 /* Solver Backend IDs */
 #define VAMP_BACKEND_CG_VAMP    0u /* Matrix-free Lanczos+PCG (N <= 256) */
-#define VAMP_BACKEND_EIGEN_VAMP 1u /* Exact Jacobi eigensolver (even N <= 128) */
+#define VAMP_BACKEND_EIGEN_VAMP 1u /* Exact Jacobi eigensolver + Local-ML (even N <= 128) */
+#define VAMP_BACKEND_SLOT_VAMP  2u /* Channel-pinned 14-symbol LDS-GEMM VAMP (even N <= 64) */
+#define VAMP_BACKEND_EP         3u /* In-place LDS Cholesky Expectation Propagation (N <= 64) */
 
 VampMimoHandle* vamp_mimo_create(void);
 void vamp_mimo_destroy(VampMimoHandle* handle);

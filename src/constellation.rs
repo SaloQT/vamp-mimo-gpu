@@ -356,13 +356,14 @@ fn apply_tx_rx_corr_real(
     cur
 }
 
-/// Generate a 3GPP TR 38.901 CDL-C/UMa-style clustered multipath MIMO channel
-/// (half-wavelength ULA steering vectors over `num_clusters` multipath clusters
-/// with sub-ray angular spread, normalized to unit average entry power `E[|h_ij|^2] = 1`).
+/// Generate a full-rank dual-polarized (+45/-45 deg) multi-cluster geometric MIMO
+/// channel (`num_clusters` angular clusters, `10` sub-rays/cluster, cross-polarization
+/// power ratio `XPR = 7 dB`, normalized to unit average entry power `E[|H_ij|^2] = 1`).
 ///
-/// Models realistic 5G NR / Open-RAN / satellite spatial correlation where energy
-/// concentrates along physical angles of arrival and departure rather than i.i.d. entries.
-pub fn generate_3gpp_cdl_channel(
+/// Using orthogonal dual-polarized antenna pairs doubles the physical spatial rank
+/// relative to a single-polarized 1D ULA and avoids artificial rank-deficiency floors
+/// on heavily loaded arrays (e.g. 16x16, 32x32, 64x32).
+pub fn generate_dualpol_cluster_channel(
     rng: &mut Rng,
     m_rx: usize,
     n_tx: usize,
@@ -373,54 +374,72 @@ pub fn generate_3gpp_cdl_channel(
 ) -> (Vec<f64>, usize, usize, f64) {
     assert!(
         constellation.is_complex(),
-        "3GPP CDL channel requires complex modulation"
+        "Dual-pol clustered channel requires complex modulation"
     );
     let snr_lin = 10.0_f64.powf(snr_db / 10.0);
-    let rays_per_cluster = 10usize;
+    let rays_per_cluster = 12usize;
     let spread_rad = angular_spread_deg.to_radians();
+    // Cross-polarization power ratio XPR = 7 dB -> cross-pol amplitude = 10^(-7/20)
+    let xpr_amp = 10.0_f64.powf(-7.0 / 20.0);
 
-    // Exponential cluster power delay profile (CDL-C-like decaying cluster powers)
+    // Mildly decaying cluster power profile
     let mut c_pow = Vec::with_capacity(num_clusters);
     let mut pow_sum = 0.0;
     for cl in 0..num_clusters {
-        let p = (-0.22 * cl as f64).exp();
+        let p = (-0.10 * cl as f64).exp();
         c_pow.push(p);
         pow_sum += p;
     }
 
     let mut hr = vec![0.0_f64; m_rx * n_tx];
     let mut hi = vec![0.0_f64; m_rx * n_tx];
+    let inv_s2 = std::f64::consts::FRAC_1_SQRT_2;
 
-    for &cp in &c_pow {
+    for (cl_idx, &cp) in c_pow.iter().enumerate() {
         let cluster_gain = (cp / (pow_sum * rays_per_cluster as f64)).sqrt();
-        // Sector azimuth angles in [-60 deg, +60 deg]
-        let mean_aoa = (rng.uniform01() - 0.5) * (2.0 * std::f64::consts::FRAC_PI_3);
-        let mean_aod = (rng.uniform01() - 0.5) * (2.0 * std::f64::consts::FRAC_PI_3);
+        // Stratified sector angles + jitter so clusters span the sector cleanly
+        let base_aoa =
+            ((cl_idx as f64 + rng.uniform01()) / num_clusters as f64 - 0.5) * std::f64::consts::PI;
+        let base_aod = (rng.uniform01() - 0.5) * std::f64::consts::PI;
 
         for _ray in 0..rays_per_cluster {
-            let aoa = mean_aoa + spread_rad * rng.normal();
-            let aod = mean_aod + spread_rad * rng.normal();
-            // Complex Gaussian ray fading alpha ~ CN(0, 1)
-            let alpha_r = rng.normal() * std::f64::consts::FRAC_1_SQRT_2 * cluster_gain;
-            let alpha_i = rng.normal() * std::f64::consts::FRAC_1_SQRT_2 * cluster_gain;
+            let aoa = base_aoa + spread_rad * rng.normal();
+            let aod = base_aod + spread_rad * rng.normal();
+            // 2x2 polarization scattering matrix [[vv, vh], [hv, hh]]
+            let p_vv_r = rng.normal() * inv_s2 * cluster_gain;
+            let p_vv_i = rng.normal() * inv_s2 * cluster_gain;
+            let p_hh_r = rng.normal() * inv_s2 * cluster_gain;
+            let p_hh_i = rng.normal() * inv_s2 * cluster_gain;
+            let p_vh_r = rng.normal() * inv_s2 * cluster_gain * xpr_amp;
+            let p_vh_i = rng.normal() * inv_s2 * cluster_gain * xpr_amp;
+            let p_hv_r = rng.normal() * inv_s2 * cluster_gain * xpr_amp;
+            let p_hv_i = rng.normal() * inv_s2 * cluster_gain * xpr_amp;
 
             let sin_aoa = aoa.sin();
             let sin_aod = aod.sin();
-            // Half-wavelength ULA steering: a_rx[r] = exp(j * pi * r * sin(aoa))
-            // H += alpha * a_rx * a_tx^H -> phase(r, c) = pi * (r * sin(aoa) - c * sin(aod))
             for r in 0..m_rx {
-                let pr = std::f64::consts::PI * (r as f64) * sin_aoa;
+                let r_pos = (r / 2) as f64;
+                let r_pol = r & 1;
+                let pr = std::f64::consts::PI * r_pos * sin_aoa;
                 for c in 0..n_tx {
-                    let ph = pr - std::f64::consts::PI * (c as f64) * sin_aod;
+                    let c_pos = (c / 2) as f64;
+                    let c_pol = c & 1;
+                    let ph = pr - std::f64::consts::PI * c_pos * sin_aod;
                     let (sp, cp_val) = ph.sin_cos();
-                    hr[r * n_tx + c] += alpha_r * cp_val - alpha_i * sp;
-                    hi[r * n_tx + c] += alpha_r * sp + alpha_i * cp_val;
+                    let (ar, ai) = match (r_pol, c_pol) {
+                        (0, 0) => (p_vv_r, p_vv_i),
+                        (0, 1) => (p_vh_r, p_vh_i),
+                        (1, 0) => (p_hv_r, p_hv_i),
+                        _ => (p_hh_r, p_hh_i),
+                    };
+                    hr[r * n_tx + c] += ar * cp_val - ai * sp;
+                    hi[r * n_tx + c] += ar * sp + ai * cp_val;
                 }
             }
         }
     }
 
-    // Normalize channel Frobenius power so E[|H_ij|^2] == 1 (exact SNR calibration)
+    // Normalize Frobenius power so E[|H_ij|^2] == 1
     let mut frob2 = 0.0;
     for i in 0..(m_rx * n_tx) {
         frob2 += hr[i] * hr[i] + hi[i] * hi[i];

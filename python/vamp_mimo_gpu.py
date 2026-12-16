@@ -31,6 +31,9 @@ BACKEND_IDS = {
     "cg": 0,
     "eigen-vamp": 1,
     "eigen": 1,
+    "slot-vamp": 2,
+    "slot": 2,
+    "ep": 3,
 }
 
 
@@ -131,7 +134,8 @@ class GpuMimoDetector:
             noise_var_complex: Total complex noise variance `N_0` (`E[|w_c|^2] = N_0`).
             modulation: `'qpsk'`, `'16qam'`, `'64qam'`, or `'256qam'`.
             subcube_k: Local-ML subcube search size `K` (0..10, evaluates `2^K` words).
-            backend: `'cg-vamp'` (matrix-free, up to 128x128) or `'eigen-vamp'`.
+            backend: `'slot-vamp'` (14-sym LDS-GEMM, N<=64), `'ep'` (Cholesky EP, N<=64),
+                `'cg-vamp'` (matrix-free, N<=256), or `'eigen-vamp'`.
 
         Returns:
             `(bits, llrs, gpu_compute_ms)` where `bits` has shape `(B_ch, L_sym, N_tx, 2*bpr)`
@@ -242,11 +246,13 @@ def _self_test() -> None:
     with GpuMimoDetector() as det:
         print(f"Loaded native GPU DLL on: {det.device_name}")
 
-        for mod, m_rx, n_tx, snr_db, syms_per_ch in [
-            ("16qam", 32, 32, 18.0, 14),
-            ("256qam", 64, 32, 27.0, 14),
+        for mod, m_rx, n_tx, snr_db, syms_per_ch, backend in [
+            ("16qam", 32, 32, 18.0, 14, "slot-vamp"),
+            ("16qam", 32, 32, 18.0, 14, "ep"),
+            ("256qam", 64, 32, 27.0, 14, "slot-vamp"),
+            ("256qam", 64, 32, 27.0, 14, "cg-vamp"),
         ]:
-            num_ch = 64
+            num_ch = 256
             _, bpr, _ = CONSTELLATION_IDS[mod]
             pam = 1 << bpr
             # Unit-variance Gray PAM levels
@@ -277,7 +283,7 @@ def _self_test() -> None:
             y_c = np.einsum("bmn,bln->blm", hc, x_c) + w_c
 
             out_bits, out_llrs, gpu_ms = det.detect_complex(
-                hc, y_c, noise_var_complex=1.0, modulation=mod, subcube_k=8, backend="cg-vamp"
+                hc, y_c, noise_var_complex=1.0, modulation=mod, subcube_k=8, backend=backend
             )
             true_flat = bits.reshape(num_ch, syms_per_ch, -1)
             ber = float(np.mean(out_bits != true_flat))
@@ -285,12 +291,12 @@ def _self_test() -> None:
             gmi = float(1.0 - np.mean(np.logaddexp(0.0, -s * out_llrs) / math.log(2.0)))
             mbps = (true_flat.size / 1e6) / (gpu_ms / 1e3)
             print(
-                f"  {m_rx}x{n_tx} {mod.upper():<6} @ {snr_db:.0f} dB "
+                f"  {m_rx}x{n_tx} {mod.upper():<6} [{backend:<9}] @ {snr_db:.0f} dB "
                 f"({num_ch * syms_per_ch} vecs): BER={ber*100:.3f}%, GMI={gmi:.4f}, "
                 f"GPU={gpu_ms:.2f} ms ({mbps:.1f} Mbps)"
             )
-            assert ber < 0.03, f"Unexpectedly high BER on {mod}: {ber}"
-            assert gmi > 0.85, f"Unexpectedly low GMI on {mod}: {gmi}"
+            assert ber < 0.03, f"Unexpectedly high BER on {mod}/{backend}: {ber}"
+            assert gmi > 0.85, f"Unexpectedly low GMI on {mod}/{backend}: {gmi}"
 
 
 if __name__ == "__main__":

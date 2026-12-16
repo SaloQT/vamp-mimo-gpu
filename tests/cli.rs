@@ -4,10 +4,12 @@ use std::process::Command;
 
 use vamp_mimo_gpu::bit_error_rate;
 use vamp_mimo_gpu::constellation::{
-    Constellation, Rng, compute_gmi, generate_3gpp_cdl_channel, generate_channel,
+    Constellation, Rng, compute_gmi, generate_channel, generate_dualpol_cluster_channel,
 };
-use vamp_mimo_gpu::cpu_ref::{detect_mmse_cpu, detect_vamp_ml_cpu, precompute_eigen_channel};
-use vamp_mimo_gpu::gpu::GpuMimoEngine;
+use vamp_mimo_gpu::cpu_ref::{
+    detect_ep_cpu, detect_mmse_cpu, detect_vamp_ml_cpu, precompute_eigen_channel,
+};
+use vamp_mimo_gpu::gpu::{GpuMimoEngine, SolverBackend};
 use vamp_mimo_gpu::ldpc::LdpcCode;
 
 #[test]
@@ -30,8 +32,12 @@ fn cli_info_reports_gpu() {
 fn gpu_jacobi_eigendecomposition_reconstructs_rectangular_correlated_gram() {
     let engine = GpuMimoEngine::new().expect("init GPU");
     let mut rng = Rng::new(101);
-    // Verify both the LDS path (n_real = 32 <= 64) and global path (n_real = 80 > 64)
-    for (num_ch, m_rx, n_tx) in [(4usize, 24usize, 16usize), (2usize, 40usize, 40usize)] {
+    // Verify all 3 Jacobi paths: All-LDS fast32 (n=32), LDS (n=48), and global (n=80)
+    for (num_ch, m_rx, n_tx) in [
+        (4usize, 24usize, 16usize),
+        (3usize, 24usize, 24usize),
+        (2usize, 40usize, 40usize),
+    ] {
         let m_real = 2 * m_rx;
         let n_real = 2 * n_tx;
 
@@ -273,7 +279,7 @@ fn gpu_cg_vamp_matches_eigen_vamp_and_handles_256qam_cdl_and_n256() {
             false,
         ),
         (
-            "32x16 256QAM CDL",
+            "32x16 256QAM DualPol",
             Constellation::Qam256,
             32,
             16,
@@ -292,7 +298,15 @@ fn gpu_cg_vamp_matches_eigen_vamp_and_handles_256qam_cdl_and_n256() {
         let mut true_bits = Vec::new();
         for _ in 0..num_ch {
             let (a_f64, _, _, sw2) = if cdl {
-                generate_3gpp_cdl_channel(&mut rng, m_rx, n_tx, constellation, snr_db, 16, 12.0)
+                generate_dualpol_cluster_channel(
+                    &mut rng,
+                    m_rx,
+                    n_tx,
+                    constellation,
+                    snr_db,
+                    20,
+                    12.0,
+                )
             } else {
                 generate_channel(&mut rng, m_rx, n_tx, constellation, snr_db, 0.6, 0.0)
             };
@@ -399,4 +413,204 @@ fn gpu_cg_vamp_matches_eigen_vamp_and_handles_256qam_cdl_and_n256() {
         vamp_ber < 0.02 && vamp_ber < mmse_ber * 0.25,
         "128x128 QPSK CG-VAMP BER ({vamp_ber:.4}) should crush MMSE ({mmse_ber:.4})"
     );
+}
+
+#[test]
+fn gpu_slot_vamp_and_ep_match_cpu_and_beat_mmse() {
+    let engine = GpuMimoEngine::new().expect("init GPU");
+    let mut rng = Rng::new(7777);
+
+    for (label, constellation, m_rx, n_tx, snr_db, corr, dualpol) in [
+        (
+            "16x16 QPSK corr",
+            Constellation::Qpsk,
+            16,
+            16,
+            9.0,
+            0.7,
+            false,
+        ),
+        (
+            "16x16 16QAM corr",
+            Constellation::Qam16,
+            16,
+            16,
+            18.0,
+            0.7,
+            false,
+        ),
+        (
+            "16x12 64QAM corr",
+            Constellation::Qam64,
+            16,
+            12,
+            22.0,
+            0.5,
+            false,
+        ),
+        (
+            "32x16 256QAM DualPol",
+            Constellation::Qam256,
+            32,
+            16,
+            27.0,
+            0.0,
+            true,
+        ),
+    ] {
+        let num_ch = 4usize;
+        let syms_per_ch = 14usize;
+        let m_real = 2 * m_rx;
+        let n_real = 2 * n_tx;
+        let bpr = constellation.bits_per_real();
+        let bits_per_sym = n_real * bpr;
+
+        let mut a_mats = Vec::with_capacity(num_ch * m_real * n_real);
+        let mut y_vecs = Vec::with_capacity(num_ch * syms_per_ch * m_real);
+        let mut true_bits = Vec::with_capacity(num_ch * syms_per_ch * bits_per_sym);
+        let mut cpu_mmse_llrs = Vec::with_capacity(num_ch * syms_per_ch * bits_per_sym);
+        let mut cpu_ep_bits = Vec::with_capacity(num_ch * syms_per_ch * bits_per_sym);
+        let mut cpu_ep_llrs = Vec::with_capacity(num_ch * syms_per_ch * bits_per_sym);
+        let mut sw2_f32 = 0.5_f32;
+
+        for _ in 0..num_ch {
+            let (a_f64, _, _, sw2) = if dualpol {
+                generate_dualpol_cluster_channel(
+                    &mut rng,
+                    m_rx,
+                    n_tx,
+                    constellation,
+                    snr_db,
+                    20,
+                    12.0,
+                )
+            } else {
+                generate_channel(&mut rng, m_rx, n_tx, constellation, snr_db, corr, 0.0)
+            };
+            sw2_f32 = sw2 as f32;
+            let noise_std = sw2.sqrt();
+            let ch_cpu = precompute_eigen_channel(&a_f64, m_real, n_real);
+            a_mats.extend(a_f64.iter().map(|&v| v as f32));
+
+            for _ in 0..syms_per_ch {
+                let sb: Vec<u8> = (0..bits_per_sym).map(|_| rng.bit()).collect();
+                let x = constellation.bits_to_symbols(&sb);
+                true_bits.extend_from_slice(&sb);
+
+                let mut y_f64 = vec![0.0_f64; m_real];
+                for r in 0..m_real {
+                    let mut acc = 0.0;
+                    for c in 0..n_real {
+                        acc += a_f64[r * n_real + c] * x[c];
+                    }
+                    y_f64[r] = acc + noise_std * rng.normal();
+                    y_vecs.push(y_f64[r] as f32);
+                }
+
+                let mut b_vec = vec![0.0_f64; n_real];
+                for r in 0..m_real {
+                    let yr = y_f64[r];
+                    for c in 0..n_real {
+                        b_vec[c] += a_f64[r * n_real + c] * yr;
+                    }
+                }
+                let y_norm_sq: f64 = y_f64.iter().map(|&v| v * v).sum();
+
+                let ref_m = detect_mmse_cpu(&ch_cpu, &b_vec, y_norm_sq, sw2, constellation);
+                cpu_mmse_llrs.extend_from_slice(&ref_m.llrs);
+
+                let ref_ep =
+                    detect_ep_cpu(&ch_cpu, &b_vec, y_norm_sq, sw2, constellation, 10, 0.75);
+                cpu_ep_bits.extend_from_slice(&ref_ep.bits);
+                cpu_ep_llrs.extend_from_slice(&ref_ep.llrs);
+            }
+        }
+
+        let c4 = engine
+            .run_compare4_batch(
+                &a_mats,
+                &y_vecs,
+                m_real,
+                n_real,
+                num_ch,
+                syms_per_ch,
+                sw2_f32,
+                constellation,
+                24,
+                8,
+                10,
+                0.75,
+                false,
+            )
+            .expect("compare4");
+
+        // 1. Slot-MMSE must match CPU f64 MMSE closely
+        let mmse_max_diff = c4
+            .mmse
+            .llrs
+            .iter()
+            .zip(cpu_mmse_llrs.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            mmse_max_diff < 5e-2,
+            "{label}: Slot-MMSE GPU vs CPU LLR max diff too large: {mmse_max_diff}"
+        );
+
+        // 2. Cholesky-EP GPU must match CPU f64 EP closely
+        let ep_gpu_gmi = compute_gmi(&true_bits, &c4.ep.llrs);
+        let ep_cpu_gmi = compute_gmi(&true_bits, &cpu_ep_llrs);
+        let ep_bit_diff = bit_error_rate(&cpu_ep_bits, &c4.ep.bits);
+        assert!(
+            (ep_gpu_gmi - ep_cpu_gmi).abs() < 0.01 && ep_bit_diff < 0.005,
+            "{label}: GPU EP (GMI={ep_gpu_gmi:.4}) diverged from CPU EP (GMI={ep_cpu_gmi:.4}, bit_diff={ep_bit_diff:.4})"
+        );
+
+        // 3. Both Slot-VAMP and EP must beat MMSE in GMI
+        let mmse_gmi = compute_gmi(&true_bits, &c4.mmse.llrs);
+        let sv_gmi = compute_gmi(&true_bits, &c4.slot_vamp.llrs);
+        assert!(
+            sv_gmi > mmse_gmi && ep_gpu_gmi > mmse_gmi,
+            "{label}: Slot-VAMP ({sv_gmi:.4}) and EP ({ep_gpu_gmi:.4}) must beat MMSE ({mmse_gmi:.4})"
+        );
+
+        // 4. Verify single-detector FFI paths match compare4 bit-for-bit
+        let sv_single = engine
+            .detect_batch(
+                &a_mats,
+                &y_vecs,
+                m_real,
+                n_real,
+                num_ch,
+                syms_per_ch,
+                sw2_f32,
+                constellation,
+                0,
+                SolverBackend::SlotVamp,
+            )
+            .expect("detect_batch slot-vamp");
+        assert_eq!(
+            sv_single.bits, c4.slot_vamp.bits,
+            "{label}: SlotVamp single vs compare4 bits"
+        );
+
+        let ep_single = engine
+            .detect_batch(
+                &a_mats,
+                &y_vecs,
+                m_real,
+                n_real,
+                num_ch,
+                syms_per_ch,
+                sw2_f32,
+                constellation,
+                0,
+                SolverBackend::Ep,
+            )
+            .expect("detect_batch ep");
+        assert_eq!(
+            ep_single.bits, c4.ep.bits,
+            "{label}: Ep single vs compare4 bits"
+        );
+    }
 }

@@ -1,5 +1,6 @@
 /target
 /.claude
+/.repograph
 /CLAUDE.md
 /python/__pycache__
 *.pyc

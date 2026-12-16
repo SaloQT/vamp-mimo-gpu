@@ -1,0 +1,142 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1220" height="520" viewBox="0 0 1220 520">
+<style>
+  text { font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Arial, sans-serif; }
+  .bg { fill: #0d1117; }
+  .panel { fill: #161b22; stroke: #30363d; stroke-width: 1.2; }
+  .title { fill: #f0f6fc; font-size: 19px; font-weight: 700; }
+  .subtitle { fill: #8b949e; font-size: 12.5px; }
+  .ptitle { fill: #e6edf3; font-size: 14.5px; font-weight: 650; }
+  .psub { fill: #8b949e; font-size: 11.5px; }
+  .axis { stroke: #484f58; stroke-width: 1.2; }
+  .grid { stroke: #21262d; stroke-width: 1; }
+  .tick { fill: #8b949e; font-size: 11px; }
+  .alabel { fill: #c9d1d9; font-size: 12px; font-weight: 600; }
+  .leg { fill: #e6edf3; font-size: 12px; font-weight: 500; }
+  .val { font-size: 10px; font-weight: 650; }
+  .plbl { font-size: 11px; font-weight: 650; }
+</style>
+<rect class="bg" width="1220" height="520" rx="10"/>
+<text class="title" x="36" y="36">AMD Radeon RX 9070 XT (Vulkan / WGSL): Throughput &amp; Accuracy-Speed Pareto Frontier</text>
+<text class="subtitle" x="36" y="56">14-symbol OFDM slots (up to 28,672 MIMO vectors/dispatch, median of 5 runs) | All-LDS Jacobi + Channel-Pinned LDS-GEMM</text>
+<rect x="36" y="72" width="14" height="10" rx="2" fill="#f85149"/>
+<text class="leg" x="56" y="82">Slot-MMSE (Linear Baseline)</text>
+<rect x="270.3" y="72" width="14" height="10" rx="2" fill="#3fb950"/>
+<text class="leg" x="290.3" y="82">Slot-VAMP (14-sym LDS-GEMM)</text>
+<rect x="504.6" y="72" width="14" height="10" rx="2" fill="#d2a8ff"/>
+<text class="leg" x="524.6" y="82">VAMP + Local-ML (K=8)</text>
+<rect x="697.5" y="72" width="14" height="10" rx="2" fill="#58a6ff"/>
+<text class="leg" x="717.5" y="82">Cholesky-EP (Cespedes 2014)</text>
+<rect class="panel" x="28" y="102" width="592" height="394" rx="8"/>
+<text class="ptitle" x="46" y="128">Decoded Soft-Output Throughput (Mbps, Log Scale)</text>
+<text class="psub" x="46" y="146">Includes Gram + Precompute + Detection on GPU (Slot-VAMP: 7x to 12.5x faster than EP)</text>
+<line class="grid" x1="90.0" y1="410.8" x2="600.0" y2="410.8"/>
+<text class="tick" x="82.0" y="414.8" text-anchor="end">10</text>
+<line class="grid" x1="90.0" y1="358.3" x2="600.0" y2="358.3"/>
+<text class="tick" x="82.0" y="362.3" text-anchor="end">30</text>
+<line class="grid" x1="90.0" y1="300.7" x2="600.0" y2="300.7"/>
+<text class="tick" x="82.0" y="304.7" text-anchor="end">100</text>
+<line class="grid" x1="90.0" y1="248.1" x2="600.0" y2="248.1"/>
+<text class="tick" x="82.0" y="252.1" text-anchor="end">300</text>
+<line class="grid" x1="90.0" y1="190.5" x2="600.0" y2="190.5"/>
+<text class="tick" x="82.0" y="194.5" text-anchor="end">1000</text>
+<line class="axis" x1="90.0" y1="168.0" x2="90.0" y2="444.0"/>
+<line class="axis" x1="90.0" y1="444.0" x2="600.0" y2="444.0"/>
+<text class="alabel" x="46.0" y="306.0" text-anchor="middle" transform="rotate(-90 46.0 306.0)">Throughput (Mbps, log scale)</text>
+<rect x="99.0" y="185.3" width="18.0" height="258.7" rx="2.5" fill="#f85149"/>
+<text class="val" x="108.0" y="180.3" text-anchor="middle" fill="#f85149">1.11G</text>
+<rect x="121.0" y="260.5" width="18.0" height="183.5" rx="2.5" fill="#3fb950"/>
+<text class="val" x="130.0" y="255.5" text-anchor="middle" fill="#3fb950">232</text>
+<rect x="143.0" y="359.2" width="18.0" height="84.8" rx="2.5" fill="#d2a8ff"/>
+<rect x="165.0" y="352.8" width="18.0" height="91.2" rx="2.5" fill="#58a6ff"/>
+<text class="val" x="174.0" y="347.8" text-anchor="middle" fill="#58a6ff">33.6</text>
+<text class="tick" x="141.0" y="461.0" text-anchor="middle" font-weight="600" fill="#c9d1d9">8x8</text>
+<text class="tick" x="141.0" y="475.0" text-anchor="middle">64-QAM</text>
+<rect x="201.0" y="234.4" width="18.0" height="209.6" rx="2.5" fill="#f85149"/>
+<rect x="223.0" y="268.1" width="18.0" height="175.9" rx="2.5" fill="#3fb950"/>
+<text class="val" x="232.0" y="263.1" text-anchor="middle" fill="#3fb950">198</text>
+<rect x="245.0" y="346.8" width="18.0" height="97.2" rx="2.5" fill="#d2a8ff"/>
+<rect x="267.0" y="388.9" width="18.0" height="55.1" rx="2.5" fill="#58a6ff"/>
+<text class="val" x="276.0" y="383.9" text-anchor="middle" fill="#58a6ff">15.8</text>
+<text class="tick" x="243.0" y="461.0" text-anchor="middle" font-weight="600" fill="#c9d1d9">16x16</text>
+<text class="tick" x="243.0" y="475.0" text-anchor="middle">16-QAM</text>
+<rect x="303.0" y="207.5" width="18.0" height="236.5" rx="2.5" fill="#f85149"/>
+<text class="val" x="312.0" y="202.5" text-anchor="middle" fill="#f85149">701</text>
+<rect x="325.0" y="241.1" width="18.0" height="202.9" rx="2.5" fill="#3fb950"/>
+<text class="val" x="334.0" y="236.1" text-anchor="middle" fill="#3fb950">347</text>
+<rect x="347.0" y="310.0" width="18.0" height="134.0" rx="2.5" fill="#d2a8ff"/>
+<rect x="369.0" y="357.5" width="18.0" height="86.5" rx="2.5" fill="#58a6ff"/>
+<text class="val" x="378.0" y="352.5" text-anchor="middle" fill="#58a6ff">30.5</text>
+<text class="tick" x="345.0" y="461.0" text-anchor="middle" font-weight="600" fill="#c9d1d9">32x16</text>
+<text class="tick" x="345.0" y="475.0" text-anchor="middle">256-QAM</text>
+<rect x="405.0" y="289.8" width="18.0" height="154.2" rx="2.5" fill="#f85149"/>
+<rect x="427.0" y="315.6" width="18.0" height="128.4" rx="2.5" fill="#3fb950"/>
+<text class="val" x="436.0" y="310.6" text-anchor="middle" fill="#3fb950">73</text>
+<rect x="449.0" y="371.2" width="18.0" height="72.8" rx="2.5" fill="#d2a8ff"/>
+<rect x="471.0" y="418.6" width="18.0" height="25.4" rx="2.5" fill="#58a6ff"/>
+<text class="val" x="480.0" y="413.6" text-anchor="middle" fill="#58a6ff">8.5</text>
+<text class="tick" x="447.0" y="461.0" text-anchor="middle" font-weight="600" fill="#c9d1d9">32x32</text>
+<text class="tick" x="447.0" y="475.0" text-anchor="middle">16-QAM</text>
+<rect x="507.0" y="258.5" width="18.0" height="185.5" rx="2.5" fill="#f85149"/>
+<rect x="529.0" y="288.3" width="18.0" height="155.7" rx="2.5" fill="#3fb950"/>
+<text class="val" x="538.0" y="283.3" text-anchor="middle" fill="#3fb950">130</text>
+<rect x="551.0" y="332.0" width="18.0" height="112.0" rx="2.5" fill="#d2a8ff"/>
+<rect x="573.0" y="386.0" width="18.0" height="58.0" rx="2.5" fill="#58a6ff"/>
+<text class="val" x="582.0" y="381.0" text-anchor="middle" fill="#58a6ff">16.8</text>
+<text class="tick" x="549.0" y="461.0" text-anchor="middle" font-weight="600" fill="#c9d1d9">64x32</text>
+<text class="tick" x="549.0" y="475.0" text-anchor="middle">256-QAM</text>
+<rect class="panel" x="640" y="102" width="552" height="394" rx="8"/>
+<text class="ptitle" x="658" y="128">Accuracy-Throughput Pareto Frontier (Correlated MIMO)</text>
+<text class="psub" x="658" y="146">Top-right is better: Slot-VAMP sits at the speed-accuracy knee; EP wins small-N GMI</text>
+<line class="grid" x1="769.5" y1="168.0" x2="769.5" y2="444.0"/>
+<text class="tick" x="769.5" y="461.0" text-anchor="middle">10</text>
+<line class="grid" x1="858.7" y1="168.0" x2="858.7" y2="444.0"/>
+<text class="tick" x="858.7" y="461.0" text-anchor="middle">25</text>
+<line class="grid" x1="926.1" y1="168.0" x2="926.1" y2="444.0"/>
+<text class="tick" x="926.1" y="461.0" text-anchor="middle">50</text>
+<line class="grid" x1="993.6" y1="168.0" x2="993.6" y2="444.0"/>
+<text class="tick" x="993.6" y="461.0" text-anchor="middle">100</text>
+<line class="grid" x1="1082.8" y1="168.0" x2="1082.8" y2="444.0"/>
+<text class="tick" x="1082.8" y="461.0" text-anchor="middle">250</text>
+<line class="grid" x1="1150.3" y1="168.0" x2="1150.3" y2="444.0"/>
+<text class="tick" x="1150.3" y="461.0" text-anchor="middle">500</text>
+<line class="grid" x1="702.0" y1="421.5" x2="1168.0" y2="421.5"/>
+<text class="tick" x="694.0" y="425.5" text-anchor="end">0.58</text>
+<line class="grid" x1="702.0" y1="376.4" x2="1168.0" y2="376.4"/>
+<text class="tick" x="694.0" y="380.4" text-anchor="end">0.62</text>
+<line class="grid" x1="702.0" y1="331.3" x2="1168.0" y2="331.3"/>
+<text class="tick" x="694.0" y="335.3" text-anchor="end">0.66</text>
+<line class="grid" x1="702.0" y1="286.3" x2="1168.0" y2="286.3"/>
+<text class="tick" x="694.0" y="290.3" text-anchor="end">0.70</text>
+<line class="grid" x1="702.0" y1="241.2" x2="1168.0" y2="241.2"/>
+<text class="tick" x="694.0" y="245.2" text-anchor="end">0.74</text>
+<line class="grid" x1="702.0" y1="196.2" x2="1168.0" y2="196.2"/>
+<text class="tick" x="694.0" y="200.2" text-anchor="end">0.78</text>
+<line class="axis" x1="702.0" y1="168.0" x2="702.0" y2="444.0"/>
+<line class="axis" x1="702.0" y1="444.0" x2="1168.0" y2="444.0"/>
+<text class="alabel" x="935.0" y="482.0" text-anchor="middle">Decoded Throughput (Mbps, log scale)</text>
+<text class="alabel" x="658.0" y="306.0" text-anchor="middle" transform="rotate(-90 658.0 306.0)">Soft-LLR GMI (bits / coded bit)</text>
+<polyline fill="none" stroke="#8b949e" stroke-width="1.4" stroke-dasharray="4,4" points="753.6,241.6 850.1,226.7 963.2,225.3 1015.6,369.4"/>
+<polyline fill="none" stroke="#6e7681" stroke-width="1.4" stroke-dasharray="2,3" points="814.0,297.1 870.7,322.9 1050.3,323.2 1120.8,404.5"/>
+<rect x="712" y="174" width="186" height="22" rx="4" fill="#0d1117" stroke="#30363d"/>
+<circle cx="724" cy="185" r="4.5" fill="#e6edf3"/>
+<text class="tick" x="734" y="189" fill="#e6edf3">Circles: 32x32 16-QAM (r=0.6)</text>
+<rect x="908" y="174" width="194" height="22" rx="4" fill="#0d1117" stroke="#30363d"/>
+<polygon points="920,180 925,185 920,190 915,185" fill="#e6edf3"/>
+<text class="tick" x="931" y="189" fill="#e6edf3">Diamonds: 16x16 16-QAM (r=0.7)</text>
+<circle cx="1015.6" cy="369.4" r="6.5" fill="#f85149" stroke="#0d1117" stroke-width="1.5"/>
+<text class="plbl" x="1025.6" y="385.4" fill="#f85149">MMSE</text>
+<circle cx="963.2" cy="225.3" r="6.5" fill="#3fb950" stroke="#0d1117" stroke-width="1.5"/>
+<text class="plbl" x="975.2" y="229.3" fill="#3fb950">Slot-VAMP</text>
+<circle cx="850.1" cy="226.7" r="6.5" fill="#d2a8ff" stroke="#0d1117" stroke-width="1.5"/>
+<text class="plbl" x="838.1" y="245.7" fill="#d2a8ff">VAMP+ML</text>
+<circle cx="753.6" cy="241.6" r="6.5" fill="#58a6ff" stroke="#0d1117" stroke-width="1.5"/>
+<text class="plbl" x="763.6" y="231.6" fill="#58a6ff">EP</text>
+<polygon points="1120.8,397.5 1127.8,404.5 1120.8,411.5 1113.8,404.5" fill="#f85149" stroke="#0d1117" stroke-width="1.4"/>
+<text class="plbl" x="1076.8" y="422.5" fill="#f85149">MMSE</text>
+<polygon points="1050.3,316.2 1057.3,323.2 1050.3,330.2 1043.3,323.2" fill="#3fb950" stroke="#0d1117" stroke-width="1.4"/>
+<text class="plbl" x="1060.3" y="315.2" fill="#3fb950">Slot-VAMP</text>
+<polygon points="870.7,315.9 877.7,322.9 870.7,329.9 863.7,322.9" fill="#d2a8ff" stroke="#0d1117" stroke-width="1.4"/>
+<text class="plbl" x="880.7" y="337.9" fill="#d2a8ff">VAMP+ML</text>
+<polygon points="814.0,290.1 821.0,297.1 814.0,304.1 807.0,297.1" fill="#58a6ff" stroke="#0d1117" stroke-width="1.4"/>
+<text class="plbl" x="824.0" y="289.1" fill="#58a6ff">EP</text>
+</svg>

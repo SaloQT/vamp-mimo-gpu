@@ -31,6 +31,8 @@ fn backend_from_id(id: u32) -> Option<SolverBackend> {
     match id {
         0 => Some(SolverBackend::CgVamp),
         1 => Some(SolverBackend::EigenVamp),
+        2 => Some(SolverBackend::SlotVamp),
+        3 => Some(SolverBackend::Ep),
         _ => None,
     }
 }
@@ -94,7 +96,7 @@ pub unsafe extern "C" fn vamp_mimo_device_name(
 /// - `a_mats`: `[num_channels * m_real * n_real]` f32 row-major
 /// - `y_vecs`: `[num_channels * syms_per_channel * m_real]` f32 row-major
 /// - `constellation_id`: 0=BPSK, 1=QPSK, 2=16QAM, 3=64QAM, 4=256QAM
-/// - `backend_id`: 0=CgVamp (matrix-free, N<=256), 1=EigenVamp (Jacobi, even N<=128)
+/// - `backend_id`: 0=CgVamp (N<=256), 1=EigenVamp (even N<=128), 2=SlotVamp (14-sym GEMM, even N<=64), 3=Ep (Cholesky EP, N<=64)
 /// - `out_bits`: `[num_symbols * n_real * bits_per_real]` u8 (0 or 1)
 /// - `out_llrs`: `[num_symbols * n_real * bits_per_real]` f32 (`log(P(b=1)/P(b=0))`)
 /// - `out_compute_ms`: optional pointer receiving pure GPU compute milliseconds
