@@ -18,6 +18,7 @@ use vamp_mimo_gpu::cpu_ref::{
 };
 use vamp_mimo_gpu::gpu::{GpuMimoEngine, PhyDetectorKind, PhySlotConfig, SolverBackend};
 use vamp_mimo_gpu::ldpc::LdpcCode;
+use vamp_mimo_gpu::nr_ldpc::{NrBaseGraph, NrLdpcCode};
 
 #[test]
 fn cli_info_reports_gpu() {
@@ -1073,4 +1074,111 @@ fn gpu_fused_phy_slot_rx_recovers_3gpp_cdl_c_mumimo_packets() {
         b_lmmse_ep < 0.25,
         "LMMSE+EP BLER on 32x16 64-QAM CDL-C @ 18 dB unexpectedly high: {b_lmmse_ep:.3}"
     );
+}
+
+#[test]
+fn gpu_3gpp_ts38212_5g_nr_bg1_and_bg2_ldpc_matches_cpu_and_recovers_punctured_bits() {
+    let engine = GpuMimoEngine::new().expect("init GPU");
+    let mut rng = Rng::new(38212);
+
+    // Covers official 3GPP TS 38.212 BG2 (All-LDS & Global) AND BG1 (Global, Z=192)
+    // including exact 2*Z systematic puncturing & zero-filler shortening!
+    for (k, n_tx, bg_expected, num_cw, ebno_db, tag) in [
+        (
+            240usize,
+            480usize,
+            NrBaseGraph::Bg2,
+            32usize,
+            3.2,
+            "5G NR BG2 K=240 All-LDS",
+        ),
+        (
+            640usize,
+            1280usize,
+            NrBaseGraph::Bg2,
+            16usize,
+            2.8,
+            "5G NR BG2 K=640 Global",
+        ),
+        (
+            1920usize,
+            2560usize,
+            NrBaseGraph::Bg1,
+            8usize,
+            4.2,
+            "5G NR BG1 K=1920 R=3/4 Global",
+        ),
+        (
+            4096usize,
+            8192usize,
+            NrBaseGraph::Bg1,
+            4usize,
+            2.5,
+            "5G NR BG1 K=4096 R=1/2 Global",
+        ),
+    ] {
+        let nr = NrLdpcCode::new(k, n_tx, NrBaseGraph::Auto);
+        assert_eq!(nr.bg, bg_expected, "{tag}: unexpected base graph selection");
+
+        let rate = k as f64 / n_tx as f64;
+        let ebno_lin = 10.0_f64.powf(ebno_db / 10.0);
+        let sigma2 = 1.0 / (2.0 * rate * ebno_lin);
+        let noise_std = sigma2.sqrt();
+
+        let mut all_info = Vec::with_capacity(num_cw * k);
+        let mut all_graph_llrs = Vec::with_capacity(num_cw * nr.n_graph);
+        let mut cpu_bits = Vec::with_capacity(num_cw * nr.n_graph);
+        let mut cpu_conv = Vec::with_capacity(num_cw);
+
+        for _ in 0..num_cw {
+            let info: Vec<u8> = (0..k).map(|_| rng.bit()).collect();
+            let full_cw = nr.encode_full(&info);
+            assert!(
+                nr.syndrome_ok(&full_cw),
+                "{tag}: TS 38.212 encoded full codeword failed H*c=0 check!"
+            );
+            let tx_cw = nr.encode_tx(&info);
+            assert_eq!(tx_cw.len(), n_tx);
+
+            let tx_llrs: Vec<f32> = tx_cw
+                .iter()
+                .map(|&b| {
+                    let x = if b == 1 { 1.0 } else { -1.0 };
+                    let y = x + noise_std * rng.normal();
+                    (2.0 * y / sigma2) as f32
+                })
+                .collect();
+            let graph_llrs = nr.expand_tx_llrs(&tx_llrs);
+            let (dec_cpu, ok_cpu) = nr.decode_min_sum_cpu(&graph_llrs, 25, 0.75);
+
+            all_info.extend_from_slice(&info);
+            all_graph_llrs.extend_from_slice(&graph_llrs);
+            cpu_bits.extend_from_slice(&dec_cpu);
+            cpu_conv.push(ok_cpu);
+        }
+
+        let gpu = engine
+            .decode_ldpc_batch(&nr.graph, &all_graph_llrs, num_cw, 25, 0.75, false)
+            .expect("gpu 5G NR LDPC decode");
+
+        assert_eq!(
+            gpu.converged, cpu_conv,
+            "{tag}: GPU vs CPU convergence mismatch on 3GPP TS 38.212 LDPC"
+        );
+        assert_eq!(
+            gpu.bits, cpu_bits,
+            "{tag}: GPU vs CPU decoded bits mismatch on 3GPP TS 38.212 LDPC"
+        );
+
+        let failed = (0..num_cw)
+            .filter(|&i| {
+                gpu.bits[i * nr.n_graph..i * nr.n_graph + k] != all_info[i * k..(i + 1) * k]
+            })
+            .count();
+        assert_eq!(
+            failed, 0,
+            "{tag}: expected 0 block errors recovering K={k} bits (incl. 2Z={} punctured), got {failed}/{num_cw}",
+            nr.punctured_prefix
+        );
+    }
 }

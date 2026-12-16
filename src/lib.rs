@@ -8,6 +8,8 @@ pub mod cpu_ref;
 pub mod ffi;
 pub mod gpu;
 pub mod ldpc;
+pub mod nr_ldpc;
+mod nr_ldpc_tables;
 
 use std::f64::consts::FRAC_1_SQRT_2;
 use std::time::Instant;
@@ -1679,10 +1681,10 @@ fn run_phy_cdl_e2e(
                 );
             }
 
-            // Benchmark Rust CPU reference on 1 slot (ChEst + MIMO + LDPC) for apples-to-apples GPU speedup!
+            // Benchmark BOTH 1-core AND real all-core parallel Rust CPU across all `num_slots`!
             let cpu_slots = 1usize;
             let t_cpu_ch = Instant::now();
-            let (_, a_cpu) = crate::chest::estimate_ofdm_channel_cpu(
+            let (_, a_cpu_1) = crate::chest::estimate_ofdm_channel_cpu(
                 &y_pilots_all[..cpu_slots * n_pilots * m_rx * l_pilots * 2],
                 &pilot_mat,
                 &w_wiener,
@@ -1695,11 +1697,11 @@ fn run_phy_cdl_e2e(
                 inv_pilot_energy as f64,
                 FRAC_1_SQRT_2,
             );
-            let cpu_chest_ms = t_cpu_ch.elapsed().as_secs_f64() * 1e3 * (num_slots as f64);
+            let cpu1_chest_ms = t_cpu_ch.elapsed().as_secs_f64() * 1e3 * (num_slots as f64);
 
             let t_cpu_mimo = Instant::now();
             for sc in 0..n_sc {
-                let a_slice: Vec<f64> = a_cpu[sc * m_real * n_real..(sc + 1) * m_real * n_real]
+                let a_slice: Vec<f64> = a_cpu_1[sc * m_real * n_real..(sc + 1) * m_real * n_real]
                     .iter()
                     .map(|&v| v as f64)
                     .collect();
@@ -1727,7 +1729,7 @@ fn run_phy_cdl_e2e(
                     );
                 }
             }
-            let cpu_mimo_ms = t_cpu_mimo.elapsed().as_secs_f64() * 1e3 * (num_slots as f64);
+            let cpu1_mimo_ms = t_cpu_mimo.elapsed().as_secs_f64() * 1e3 * (num_slots as f64);
 
             let t_cpu_ldpc = Instant::now();
             for cw in 0..cws_per_slot {
@@ -1737,23 +1739,158 @@ fn run_phy_cdl_e2e(
                     0.75,
                 );
             }
-            let cpu_ldpc_ms = t_cpu_ldpc.elapsed().as_secs_f64() * 1e3 * (num_slots as f64);
+            let cpu1_ldpc_ms = t_cpu_ldpc.elapsed().as_secs_f64() * 1e3 * (num_slots as f64);
+            let cpu1_tot_ms = cpu1_chest_ms + cpu1_mimo_ms + cpu1_ldpc_ms;
 
-            let cpu_tot_ms = cpu_chest_ms + cpu_mimo_ms + cpu_ldpc_ms;
+            // Real all-core parallel Rust CPU across ALL hardware threads (no extrapolation!)
+            let n_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(num_slots.max(1));
+            let yp_per_slot = n_pilots * m_rx * l_pilots * 2;
+            let a_per_slot = n_sc * m_real * n_real;
+            let y_per_slot = n_sc * syms_per_slot * m_real;
+            let t_par_ch = Instant::now();
+            let mut a_all_cpu = vec![0.0_f32; num_slots * a_per_slot];
+            let chunk_slots = num_slots.div_ceil(n_threads);
+            std::thread::scope(|s| {
+                for (tid, a_chunk) in a_all_cpu.chunks_mut(chunk_slots * a_per_slot).enumerate() {
+                    let s0 = tid * chunk_slots;
+                    let cnt = a_chunk.len() / a_per_slot;
+                    if cnt == 0 {
+                        continue;
+                    }
+                    let yp_slice = &y_pilots_all[s0 * yp_per_slot..(s0 + cnt) * yp_per_slot];
+                    let pm = &pilot_mat;
+                    let ww = &w_wiener;
+                    s.spawn(move || {
+                        let (_, a_part) = crate::chest::estimate_ofdm_channel_cpu(
+                            yp_slice,
+                            pm,
+                            ww,
+                            m_rx,
+                            n_tx,
+                            l_pilots,
+                            n_pilots,
+                            n_sc,
+                            cnt,
+                            inv_pilot_energy as f64,
+                            FRAC_1_SQRT_2,
+                        );
+                        a_chunk.copy_from_slice(&a_part);
+                    });
+                }
+            });
+            let cpum_chest_ms = t_par_ch.elapsed().as_secs_f64() * 1e3;
+
+            let t_par_mimo = Instant::now();
+            let total_ch = num_slots * n_sc;
+            let par_threads_full = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1);
+            let ch_per_thr = total_ch.div_ceil(par_threads_full);
+            std::thread::scope(|s| {
+                for tid in 0..par_threads_full {
+                    let c0 = tid * ch_per_thr;
+                    let c1 = (c0 + ch_per_thr).min(total_ch);
+                    if c0 >= c1 {
+                        continue;
+                    }
+                    let a_ref = &a_all_cpu;
+                    let y_ref = &y_data_all;
+                    s.spawn(move || {
+                        let mut b = vec![0.0_f64; n_real];
+                        let mut a_f64 = vec![0.0_f64; m_real * n_real];
+                        let mut y_f64 = vec![0.0_f64; m_real];
+                        for ch_idx in c0..c1 {
+                            let a_src =
+                                &a_ref[ch_idx * m_real * n_real..(ch_idx + 1) * m_real * n_real];
+                            for (d, &v) in a_f64.iter_mut().zip(a_src.iter()) {
+                                *d = v as f64;
+                            }
+                            let ch =
+                                crate::cpu_ref::precompute_eigen_channel(&a_f64, m_real, n_real);
+                            for t in 0..syms_per_slot {
+                                let y_off = (ch_idx * syms_per_slot + t) * m_real;
+                                for (d, &v) in
+                                    y_f64.iter_mut().zip(y_ref[y_off..y_off + m_real].iter())
+                                {
+                                    *d = v as f64;
+                                }
+                                b.fill(0.0);
+                                for r in 0..m_real {
+                                    let yr = y_f64[r];
+                                    for c in 0..n_real {
+                                        b[c] += a_f64[r * n_real + c] * yr;
+                                    }
+                                }
+                                let ynorm: f64 = y_f64.iter().map(|&v| v * v).sum();
+                                let _ = crate::cpu_ref::detect_vamp_ml_cpu(
+                                    &ch,
+                                    &b,
+                                    ynorm,
+                                    sigma_eff_lmmse as f64,
+                                    constellation,
+                                    0,
+                                );
+                            }
+                        }
+                    });
+                }
+            });
+            let cpum_mimo_ms = t_par_mimo.elapsed().as_secs_f64() * 1e3;
+
+            let t_par_ldpc = Instant::now();
+            let cw_per_thr = total_cws.div_ceil(par_threads_full);
+            std::thread::scope(|s| {
+                for tid in 0..par_threads_full {
+                    let w0 = tid * cw_per_thr;
+                    let w1 = (w0 + cw_per_thr).min(total_cws);
+                    if w0 >= w1 {
+                        continue;
+                    }
+                    let llrs_ref = &lmmse_vamp.cw_llrs;
+                    let ldpc_ref = &ldpc;
+                    s.spawn(move || {
+                        for cw in w0..w1 {
+                            let _ = ldpc_ref.decode_min_sum(
+                                &llrs_ref[cw * n_code..(cw + 1) * n_code],
+                                30,
+                                0.75,
+                            );
+                        }
+                    });
+                }
+            });
+            let cpum_ldpc_ms = t_par_ldpc.elapsed().as_secs_f64() * 1e3;
+            let cpum_tot_ms = cpum_chest_ms + cpum_mimo_ms + cpum_ldpc_ms;
+            let _ = y_per_slot;
+
             let gpu_tot_ms = (lmmse_vamp.chest_time + lmmse_vamp.mimo_time + lmmse_vamp.ldpc_time)
                 .as_secs_f64()
                 * 1e3;
             println!();
             println!(
-                "Single-core Rust CPU baseline (extrapolated to {} slots): ChEst={:.1} ms, MIMO={:.1} ms, LDPC={:.1} ms, Total={:.1} ms",
-                num_slots, cpu_chest_ms, cpu_mimo_ms, cpu_ldpc_ms, cpu_tot_ms
+                "1-Core Rust CPU baseline (extrapolated {} slots): ChEst={:.1} ms, MIMO={:.1} ms, LDPC={:.1} ms, Total={:.1} ms -> GPU {:.1}x",
+                num_slots,
+                cpu1_chest_ms,
+                cpu1_mimo_ms,
+                cpu1_ldpc_ms,
+                cpu1_tot_ms,
+                cpu1_tot_ms / gpu_tot_ms.max(1e-6),
             );
             println!(
-                "End-to-End RX 9070 XT GPU Speedup (GPU LMMSE + Slot-VAMP + GPU LDPC vs Rust CPU): {:.1}x (ChEst {:.1}x, MIMO {:.1}x, LDPC {:.1}x)",
-                cpu_tot_ms / gpu_tot_ms.max(1e-6),
-                cpu_chest_ms / (lmmse_vamp.chest_time.as_secs_f64() * 1e3).max(1e-6),
-                cpu_mimo_ms / (lmmse_vamp.mimo_time.as_secs_f64() * 1e3).max(1e-6),
-                cpu_ldpc_ms / (lmmse_vamp.ldpc_time.as_secs_f64() * 1e3).max(1e-6),
+                "All-Core ({} threads) Rust CPU (full {} slots):  ChEst={:.1} ms, MIMO={:.1} ms, LDPC={:.1} ms, Total={:.1} ms -> GPU {:.1}x (ChEst {:.1}x, MIMO {:.1}x, LDPC {:.1}x)",
+                par_threads_full,
+                num_slots,
+                cpum_chest_ms,
+                cpum_mimo_ms,
+                cpum_ldpc_ms,
+                cpum_tot_ms,
+                cpum_tot_ms / gpu_tot_ms.max(1e-6),
+                cpum_chest_ms / (lmmse_vamp.chest_time.as_secs_f64() * 1e3).max(1e-6),
+                cpum_mimo_ms / (lmmse_vamp.mimo_time.as_secs_f64() * 1e3).max(1e-6),
+                cpum_ldpc_ms / (lmmse_vamp.ldpc_time.as_secs_f64() * 1e3).max(1e-6),
             );
         }
     }

@@ -125,9 +125,11 @@ class SionnaGpuLdpcDecoder:
     """Drop-in GPU Normalized Min-Sum LDPC Decoder for Sionna `LDPC5GEncoder` or custom `pcm`.
 
     Accepts either an `LdpcGraph`, a binary parity-check matrix `pcm` (NumPy/SciPy sparse),
-    or a Sionna `LDPC5GEncoder` instance (reads `encoder._pcm` automatically).
-    Note: Sionna uses `LLR = log(P(b=0)/P(b=1))` by default; pass `sionna_sign_convention=True`
-    to flip LLR signs cleanly before/after GPU BP decoding.
+    or a real NVIDIA Sionna `LDPC5GEncoder` instance. When given an `LDPC5GEncoder`, it
+    automatically prunes unused 3GPP TS 38.212 rows, restores the `2*Z` punctured systematic
+    bits (`0.0` LLR) and `k_ldpc - k` zero-filler bits (`-20.0` LLR), runs GPU BP decoding,
+    and returns the `[..., k]` decoded information bits - a true 1-line drop-in replacement
+    for `sionna.phy.fec.ldpc.LDPC5GDecoder` on AMD Vulkan / Apple Metal!
     """
 
     def __init__(
@@ -140,9 +142,35 @@ class SionnaGpuLdpcDecoder:
         engine: Optional[GpuPhyEngine] = None,
         lib_path: str | Path | None = None,
     ):
+        self._nr_puncture_2z = 0
+        self._nr_k = None
+        self._nr_k_ldpc = None
+        self._nr_n_tx = None
+
         if isinstance(encoder_or_pcm, LdpcGraph):
             self.graph = encoder_or_pcm
             k_default = return_info_bits
+        elif hasattr(encoder_or_pcm, "_pcm") and hasattr(encoder_or_pcm, "z") and hasattr(encoder_or_pcm, "k_ldpc"):
+            # Real NVIDIA Sionna LDPC5GEncoder: apply exact 3GPP TS 38.212 PCM pruning + 2Z puncturing
+            enc = encoder_or_pcm
+            z = int(enc.z)
+            k = int(enc.k)
+            k_ldpc = int(enc.k_ldpc)
+            n_tx = int(enc.n)
+            sys_tx = k - 2 * z
+            n_par_tx = n_tx - sys_tx
+            pcm_full = enc._pcm.tocsr() if hasattr(enc._pcm, "tocsr") else np.asarray(enc._pcm)
+            m_b_max = pcm_full.shape[0] // z
+            m_b_used = max(4, min(m_b_max, (n_par_tx + z - 1) // z))
+            m_used = m_b_used * z
+            n_used = k_ldpc + m_used
+            pcm_pruned = pcm_full[:m_used, :n_used]
+            self.graph = LdpcGraph.from_parity_check_matrix(pcm_pruned)
+            self._nr_puncture_2z = 2 * z
+            self._nr_k = k
+            self._nr_k_ldpc = k_ldpc
+            self._nr_n_tx = n_tx
+            k_default = k if return_info_bits is None else return_info_bits
         elif hasattr(encoder_or_pcm, "_pcm"):
             self.graph = LdpcGraph.from_parity_check_matrix(encoder_or_pcm._pcm)
             k_default = getattr(encoder_or_pcm, "k", return_info_bits)
@@ -160,12 +188,39 @@ class SionnaGpuLdpcDecoder:
         llr_np = _to_numpy(llrs).astype(np.float32, copy=False)
         if self.sionna_sign_convention:
             llr_np = -llr_np
-        bits, _, _ = self.engine.decode_ldpc(
-            self.graph,
-            llr_np,
-            max_iters=self.max_iters,
-            norm_factor=self.norm_factor,
-        )
+
+        if self._nr_k is not None and llr_np.shape[-1] == self._nr_n_tx:
+            # Expand rate-matched 5G NR transmitted LLRs into pruned graph LLRs
+            lead = llr_np.shape[:-1]
+            flat = llr_np.reshape(-1, self._nr_n_tx)
+            num_cw = flat.shape[0]
+            k = self._nr_k
+            k_ldpc = self._nr_k_ldpc
+            p2z = self._nr_puncture_2z
+            sys_tx = k - p2z
+            n_par_tx = self._nr_n_tx - sys_tx
+            n_g = self.graph.n
+            expanded = np.zeros((num_cw, n_g), dtype=np.float32)
+            expanded[:, p2z:k] = flat[:, :sys_tx]
+            if k_ldpc > k:
+                expanded[:, k:k_ldpc] = -20.0
+            fit = min(n_par_tx, n_g - k_ldpc)
+            expanded[:, k_ldpc : k_ldpc + fit] = flat[:, sys_tx : sys_tx + fit]
+            bits, _, _ = self.engine.decode_ldpc(
+                self.graph,
+                expanded,
+                max_iters=self.max_iters,
+                norm_factor=self.norm_factor,
+            )
+            bits = bits.reshape(*lead, n_g)
+        else:
+            bits, _, _ = self.engine.decode_ldpc(
+                self.graph,
+                llr_np,
+                max_iters=self.max_iters,
+                norm_factor=self.norm_factor,
+            )
+
         if self.return_info_bits is not None:
             bits = bits[..., : int(self.return_info_bits)]
         return _wrap_like(bits.astype(np.float32), llrs)
