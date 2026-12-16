@@ -1,0 +1,131 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to attach artifacts to (e.g. v0.3.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-artifacts:
+    name: Package (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            os: ubuntu-22.04
+            bin_file: vamp-mimo
+            lib_file: libvamp_mimo_gpu.so
+            extra_lib: ""
+            wheel_plat: linux_x86_64
+            archive_ext: tar.gz
+          - label: macos-arm64
+            os: macos-14
+            bin_file: vamp-mimo
+            lib_file: libvamp_mimo_gpu.dylib
+            extra_lib: ""
+            wheel_plat: macosx_11_0_arm64
+            archive_ext: tar.gz
+          - label: windows-x86_64
+            os: windows-latest
+            bin_file: vamp-mimo.exe
+            lib_file: vamp_mimo_gpu.dll
+            extra_lib: vamp_mimo_gpu.dll.lib
+            wheel_plat: win_amd64
+            archive_ext: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build release CLI and shared library
+        run: cargo build --release
+
+      - name: Build Python wheel with bundled native GPU library
+        shell: bash
+        run: |
+          mkdir -p release-assets
+          cp "target/release/${{ matrix.lib_file }}" "python/vamp_mimo_gpu/${{ matrix.lib_file }}"
+          python -m pip install --upgrade pip build wheel
+          python -m build --wheel --outdir dist
+          python -m wheel tags --remove --platform-tag "${{ matrix.wheel_plat }}" dist/*.whl
+          cp dist/*.whl release-assets/
+
+      - name: Package SDK archive (tar.gz)
+        if: matrix.archive_ext == 'tar.gz'
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          STAGE="vamp-mimo-gpu-${TAG}-${{ matrix.label }}"
+          mkdir -p "${STAGE}/include" "${STAGE}/examples"
+          cp "target/release/${{ matrix.bin_file }}" "${STAGE}/"
+          cp "target/release/${{ matrix.lib_file }}" "${STAGE}/"
+          cp include/vamp_mimo_gpu.h "${STAGE}/include/"
+          cp -r examples/oai_nrLDPC_coding_vamp "${STAGE}/examples/"
+          cp README.md LICENSE COPYING COMMERCIAL.md "${STAGE}/"
+          tar -czf "release-assets/${STAGE}.tar.gz" "${STAGE}"
+
+      - name: Package SDK archive (zip)
+        if: matrix.archive_ext == 'zip'
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { $env:GITHUB_REF_NAME }
+          $stage = "vamp-mimo-gpu-$tag-${{ matrix.label }}"
+          New-Item -ItemType Directory -Force -Path "$stage\include", "$stage\examples" | Out-Null
+          Copy-Item "target\release\${{ matrix.bin_file }}" "$stage\"
+          Copy-Item "target\release\${{ matrix.lib_file }}" "$stage\"
+          if ("${{ matrix.extra_lib }}" -ne "" -and (Test-Path "target\release\${{ matrix.extra_lib }}")) {
+            Copy-Item "target\release\${{ matrix.extra_lib }}" "$stage\"
+          }
+          Copy-Item "include\vamp_mimo_gpu.h" "$stage\include\"
+          Copy-Item -Recurse "examples\oai_nrLDPC_coding_vamp" "$stage\examples\"
+          Copy-Item README.md, LICENSE, COPYING, COMMERCIAL.md "$stage\"
+          Compress-Archive -Path $stage -DestinationPath "release-assets\$stage.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: assets-${{ matrix.label }}
+          path: release-assets/*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-artifacts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: all-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd all-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create / Update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: all-assets/*

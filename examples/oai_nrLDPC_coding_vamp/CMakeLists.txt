@@ -6,7 +6,7 @@ set(VAMP_MIMO_DIR "${CMAKE_CURRENT_LIST_DIR}/../.." CACHE PATH "Path to vamp-mim
 set(OAI_ROOT "" CACHE PATH "Path to OpenAirInterface openairinterface5g repo root (leave empty for standalone mock test)")
 
 find_library(VAMP_MIMO_LIB
-    NAMES vamp_mimo_gpu
+    NAMES vamp_mimo_gpu vamp_mimo_gpu.dll
     PATHS
         "${VAMP_MIMO_DIR}/target/release"
         "${VAMP_MIMO_DIR}/target/debug"

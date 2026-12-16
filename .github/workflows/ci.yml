@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: Format & Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (-D warnings)
+        run: cargo clippy --all-targets -- -D warnings
+
+  build-and-verify:
+    name: Build & Verify (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux x86_64 (Vulkan)
+            os: ubuntu-22.04
+            lib_file: libvamp_mimo_gpu.so
+            wheel_plat: linux_x86_64
+          - label: macOS arm64 (Apple Metal)
+            os: macos-14
+            lib_file: libvamp_mimo_gpu.dylib
+            wheel_plat: macosx_11_0_arm64
+          - label: Windows x64 (Vulkan / DX12)
+            os: windows-latest
+            lib_file: vamp_mimo_gpu.dll
+            wheel_plat: win_amd64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build release binary and shared library
+        run: cargo build --release
+
+      - name: Run CPU unit tests (3GPP TS 38.212 CRC-24A/B/16, HARQ RV0-RV3, LBRM, LDPC)
+        run: |
+          cargo test --release --lib
+          cargo test --release --test cli ldpc_encode_and_soft_decode_recovers_noisy_codeword
+
+      - name: Compile OAI nrLDPC_coding C plugin shim (Linux / macOS)
+        if: runner.os != 'Windows'
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror \
+            -DVAMP_OAI_STANDALONE_MOCK=1 \
+            -I include -I examples/oai_nrLDPC_coding_vamp \
+            examples/oai_nrLDPC_coding_vamp/nrLDPC_coding_vamp.c \
+            examples/oai_nrLDPC_coding_vamp/test_oai_shim.c \
+            -L target/release -lvamp_mimo_gpu \
+            -Wl,-rpath,"$PWD/target/release" \
+            -o target/release/test_oai_shim
+
+      - name: Compile OAI nrLDPC_coding C plugin shim (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cmake -S examples/oai_nrLDPC_coding_vamp -B build-oai-mock -DVAMP_MIMO_DIR="$PWD"
+          cmake --build build-oai-mock --config Release
+
+      - name: Build self-contained Python wheel & verify import
+        shell: bash
+        run: |
+          cp "target/release/${{ matrix.lib_file }}" "python/vamp_mimo_gpu/${{ matrix.lib_file }}"
+          python -m pip install --upgrade pip build wheel numpy
+          python -m build --wheel --outdir dist
+          python -m wheel tags --remove --platform-tag "${{ matrix.wheel_plat }}" dist/*.whl
+          python -m pip install --force-reinstall dist/*.whl
+          python -c "import vamp_mimo_gpu; from vamp_mimo_gpu import _default_lib_path; p = _default_lib_path(); assert p.exists(), p; print('Wheel lib OK:', p)"
