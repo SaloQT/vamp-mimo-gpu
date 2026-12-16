@@ -90,39 +90,39 @@
 <text x="144" y="436" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="11.5">Perfect CSI + Slot-VAMP</text>
 <rect x="412" y="130" width="196" height="58" rx="7" fill="#132238" stroke="#14b8a6" stroke-width="1"/>
 <text x="422" y="148" fill="#5eead4" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" font-weight="700">DMRS Wiener-LMMSE Gain</text>
-<text x="422" y="165" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="11">+2.66 dB NMSE over LS-Linear</text>
+<text x="422" y="165" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="11">+2.67 dB NMSE over LS-Linear</text>
 <text x="422" y="180" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="11">LMMSE+EP matches Perf-MMSE</text>
 <text x="674" y="136" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="12.3" font-weight="600">5G NR BG1 LDPC (K=4096) vs Sionna 2.2</text>
-<text x="1224" y="136" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.8">16.3 ms wall vs 7,550 ms (0.0% BLER)</text>
+<text x="1224" y="136" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.8">8.9 ms wall vs 7,413 ms (0.0% BLER)</text>
 <rect x="674" y="144" width="464" height="18" rx="4" fill="#1e293b"/>
-<rect x="674" y="144" width="445.3" height="18" rx="4" fill="#38bdf8"/>
-<text x="1129.3" y="157" fill="#38bdf8" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">463.5x</text>
+<rect x="674" y="144" width="445.4" height="18" rx="4" fill="#38bdf8"/>
+<text x="1129.4" y="157" fill="#38bdf8" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">831.2x</text>
 <text x="674" y="192" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="12.3" font-weight="600">5G NR BG2 LDPC (K=640) vs Sionna 2.2</text>
-<text x="1224" y="192" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.8">6.4 ms wall vs 2,315 ms (0.0% BLER)</text>
+<text x="1224" y="192" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.8">3.6 ms wall vs 2,207 ms (0.0% BLER)</text>
 <rect x="674" y="200" width="464" height="18" rx="4" fill="#1e293b"/>
-<rect x="674" y="200" width="427.1" height="18" rx="4" fill="#14b8a6"/>
-<text x="1111.1" y="213" fill="#14b8a6" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">360.6x</text>
+<rect x="674" y="200" width="424.6" height="18" rx="4" fill="#14b8a6"/>
+<text x="1108.6" y="213" fill="#14b8a6" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">606.6x</text>
 <text x="674" y="248" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="12.3" font-weight="600">5G NR BG2 LDPC (K=240) vs Sionna 2.2</text>
-<text x="1224" y="248" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.8">5.1 ms wall vs 1,684 ms (0.0% BLER)</text>
+<text x="1224" y="248" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.8">3.1 ms wall vs 1,645 ms (0.0% BLER)</text>
 <rect x="674" y="256" width="464" height="18" rx="4" fill="#1e293b"/>
-<rect x="674" y="256" width="420.5" height="18" rx="4" fill="#2dd4bf"/>
-<text x="1104.5" y="269" fill="#2dd4bf" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">329.4x</text>
+<rect x="674" y="256" width="415.1" height="18" rx="4" fill="#2dd4bf"/>
+<text x="1099.1" y="269" fill="#2dd4bf" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">525.7x</text>
 <text x="674" y="304" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="12.3" font-weight="600">16x16 16-QAM MIMO vs Sionna EP(10)</text>
-<text x="1224" y="304" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.8">3.0 ms wall Slot-VAMP vs 372 ms</text>
+<text x="1224" y="304" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.8">2.6 ms wall Slot-VAMP vs 309 ms</text>
 <rect x="674" y="312" width="464" height="18" rx="4" fill="#1e293b"/>
-<rect x="674" y="312" width="349.5" height="18" rx="4" fill="#a78bfa"/>
-<text x="1033.5" y="325" fill="#a78bfa" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">123.8x</text>
-<text x="674" y="360" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="12.3" font-weight="600">32x16 64-QAM MIMO vs Sionna LMMSE</text>
-<text x="1224" y="360" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.8">4.8 ms wall Slot-VAMP vs 106 ms</text>
+<rect x="674" y="312" width="316.6" height="18" rx="4" fill="#a78bfa"/>
+<text x="1000.6" y="325" fill="#a78bfa" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">119.0x</text>
+<text x="674" y="360" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="12.3" font-weight="600">16x16 Cholesky-EP vs Sionna EP(10)</text>
+<text x="1224" y="360" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.8">9.7 ms wall EP vs 309 ms (Wave32)</text>
 <rect x="674" y="368" width="464" height="18" rx="4" fill="#1e293b"/>
-<rect x="674" y="368" width="224.2" height="18" rx="4" fill="#34d399"/>
-<text x="908.2" y="381" fill="#34d399" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">22.0x</text>
+<rect x="674" y="368" width="229.0" height="18" rx="4" fill="#34d399"/>
+<text x="913.0" y="381" fill="#34d399" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">31.7x</text>
 <text x="674" y="416" fill="#f1f5f9" font-family="Segoe UI, Arial, sans-serif" font-size="12.3" font-weight="600">Fused E2E PHY vs 32-Thread Rust CPU</text>
-<text x="1224" y="416" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.8">12.2 ms GPU vs 215 ms (9950X 32t)</text>
+<text x="1224" y="416" text-anchor="end" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.8">8.4 ms GPU vs 206 ms (9950X 32t)</text>
 <rect x="674" y="424" width="464" height="18" rx="4" fill="#1e293b"/>
-<rect x="674" y="424" width="208.0" height="18" rx="4" fill="#f59e0b"/>
-<text x="892.0" y="437" fill="#f59e0b" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">17.6x</text>
+<rect x="674" y="424" width="211.7" height="18" rx="4" fill="#f59e0b"/>
+<text x="895.7" y="437" fill="#f59e0b" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">24.4x</text>
 <rect x="674" y="476" width="554" height="38" rx="7" fill="#0b1120" stroke="#334155" stroke-width="1"/>
-<text x="686" y="492" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="11.3" font-weight="600">E2E 32x16 64-QAM @ &lt;5% BLER: 379 Mbps (LMMSE+MMSE, 6.2 ms) | 194 Mbps (VAMP, 12.2 ms)</text>
+<text x="686" y="492" fill="#e2e8f0" font-family="Segoe UI, Arial, sans-serif" font-size="11.3" font-weight="600">E2E 32x16 64-QAM @ &lt;5% BLER: 537 Mbps (LMMSE+MMSE, 4.4 ms) | 281 Mbps (VAMP, 8.4 ms)</text>
 <text x="686" y="507" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="10.8">Log-scale speedup bars | All Python wall times include PyTorch/ctypes + PCIe transfer</text>
 </svg>

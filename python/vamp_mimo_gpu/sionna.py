@@ -65,6 +65,7 @@ class SionnaGpuChannelEstimator:
         self.mode = mode.lower()
         self._owns_engine = engine is None
         self.engine = engine if engine is not None else GpuPhyEngine(lib_path=lib_path)
+        self._expand_buf: Optional[np.ndarray] = None
         self._w_lin = build_linear_ls_freq_matrix(self.n_sc, self.pilot_indices)
 
     def __call__(self, y_pilots, pilot_mat, inv_pilot_energy: float, ls_noise_var: float = 1e-2):
@@ -106,6 +107,7 @@ class SionnaGpuMimoDetector:
         self.backend = backend
         self._owns_engine = engine is None
         self.engine = engine if engine is not None else GpuPhyEngine(lib_path=lib_path)
+        self._expand_buf: Optional[np.ndarray] = None
 
     def __call__(self, y, h, no: float):
         y_np = _to_numpy(y)
@@ -183,6 +185,7 @@ class SionnaGpuLdpcDecoder:
         self.return_info_bits = k_default
         self._owns_engine = engine is None
         self.engine = engine if engine is not None else GpuPhyEngine(lib_path=lib_path)
+        self._expand_buf: Optional[np.ndarray] = None
 
     def __call__(self, llrs):
         llr_np = _to_numpy(llrs).astype(np.float32, copy=False)
@@ -200,11 +203,13 @@ class SionnaGpuLdpcDecoder:
             sys_tx = k - p2z
             n_par_tx = self._nr_n_tx - sys_tx
             n_g = self.graph.n
-            expanded = np.zeros((num_cw, n_g), dtype=np.float32)
-            expanded[:, p2z:k] = flat[:, :sys_tx]
-            if k_ldpc > k:
-                expanded[:, k:k_ldpc] = -20.0
             fit = min(n_par_tx, n_g - k_ldpc)
+            if self._expand_buf is None or self._expand_buf.shape != (num_cw, n_g):
+                self._expand_buf = np.zeros((num_cw, n_g), dtype=np.float32)
+                if k_ldpc > k:
+                    self._expand_buf[:, k:k_ldpc] = -20.0
+            expanded = self._expand_buf
+            expanded[:, p2z:k] = flat[:, :sys_tx]
             expanded[:, k_ldpc : k_ldpc + fit] = flat[:, sys_tx : sys_tx + fit]
             bits, _, _ = self.engine.decode_ldpc(
                 self.graph,
@@ -261,6 +266,7 @@ class SionnaGpuPhyReceiver:
         self.ldpc_norm = float(ldpc_norm)
         self._owns_engine = engine is None
         self.engine = engine if engine is not None else GpuPhyEngine(lib_path=lib_path)
+        self._expand_buf: Optional[np.ndarray] = None
 
     def __call__(
         self,

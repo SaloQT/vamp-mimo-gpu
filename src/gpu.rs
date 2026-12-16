@@ -6,6 +6,7 @@
 //!   3. `compute_rhs_slot` / `compute_rhs`: `b = A^T y` (7x channel-matrix reuse across OFDM tiles)
 //!   4. `slot_vamp_detect` / `slot_mmse_detect` / `ep_detect` / `vamp_ml_detect` / `cg_vamp_ml_detect`
 
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
@@ -269,6 +270,65 @@ pub enum SolverBackend {
     EigenVamp,
 }
 
+/// Persistent cached GPU buffers for zero-reallocation LDPC decoding (Python / Sionna / C ABI).
+#[derive(Default)]
+struct LdpcBufferCache {
+    graph_key: Option<(usize, usize, usize, u64)>,
+    graph_buf: Option<wgpu::Buffer>,
+    graph_offsets: (u32, u32, u32),
+    params_buf: Option<wgpu::Buffer>,
+    llr_cap: usize,
+    llr_buf: Option<wgpu::Buffer>,
+    bits_cap: usize,
+    out_bits_buf: Option<wgpu::Buffer>,
+    bits_staging: Option<wgpu::Buffer>,
+    conv_cap: usize,
+    out_conv_buf: Option<wgpu::Buffer>,
+    conv_staging: Option<wgpu::Buffer>,
+    g_post_cap: usize,
+    g_post_buf: Option<wgpu::Buffer>,
+    g_c2v_cap: usize,
+    g_c2v_buf: Option<wgpu::Buffer>,
+}
+
+fn unpack_ldpc_bits(packed: &[u32], num_codewords: usize, n: usize) -> Vec<u8> {
+    let words_per_cw = n.div_ceil(32);
+    let mut bits = vec![0u8; num_codewords * n];
+    for cw in 0..num_codewords {
+        let src = &packed[cw * words_per_cw..(cw + 1) * words_per_cw];
+        let dst = &mut bits[cw * n..(cw + 1) * n];
+        for (w_idx, &word) in src.iter().enumerate() {
+            let v0 = w_idx * 32;
+            let cnt = (n - v0).min(32);
+            for b in 0..cnt {
+                dst[v0 + b] = ((word >> b) & 1) as u8;
+            }
+        }
+    }
+    bits
+}
+
+fn ldpc_graph_hash(graph: &LdpcGraphCsr) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, v: u32| {
+        *h ^= v as u64;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for &x in &graph.check_ptr {
+        mix(&mut h, x);
+    }
+    for &x in &graph.edge_var {
+        mix(&mut h, x);
+    }
+    for &x in &graph.var_ptr {
+        mix(&mut h, x);
+    }
+    for &x in &graph.var_edges {
+        mix(&mut h, x);
+    }
+    h
+}
+
 /// Persistent GPU compute pipelines compiled once at startup.
 pub struct GpuMimoEngine {
     device: wgpu::Device,
@@ -289,12 +349,15 @@ pub struct GpuMimoEngine {
     slot_mmse_fast32_pipeline: wgpu::ComputePipeline,
     slot_vamp_pipeline: wgpu::ComputePipeline,
     slot_mmse_pipeline: wgpu::ComputePipeline,
+    ep_fast32_pipeline: wgpu::ComputePipeline,
     ep_pipeline: wgpu::ComputePipeline,
+    ldpc_fast640_pipeline: wgpu::ComputePipeline,
     ldpc_lds_pipeline: wgpu::ComputePipeline,
     ldpc_global_pipeline: wgpu::ComputePipeline,
     chest_ls_pipeline: wgpu::ComputePipeline,
     chest_interp_pipeline: wgpu::ComputePipeline,
     deinterleave_pipeline: wgpu::ComputePipeline,
+    ldpc_cache: Mutex<LdpcBufferCache>,
 }
 
 impl GpuMimoEngine {
@@ -405,10 +468,22 @@ impl GpuMimoEngine {
             include_str!("../shaders/slot_vamp_gpu.wgsl"),
         )
         .await?;
+        let ep_fast32_shader = compile_wgsl(
+            &device,
+            "ep_fast32.wgsl",
+            include_str!("../shaders/ep_fast32.wgsl"),
+        )
+        .await?;
         let ep_shader = compile_wgsl(
             &device,
             "ep_gpu.wgsl",
             include_str!("../shaders/ep_gpu.wgsl"),
+        )
+        .await?;
+        let ldpc_fast640_shader = compile_wgsl(
+            &device,
+            "ldpc_bp_fast640.wgsl",
+            include_str!("../shaders/ldpc_bp_fast640.wgsl"),
         )
         .await?;
         let ldpc_shader = compile_wgsl(
@@ -473,7 +548,10 @@ impl GpuMimoEngine {
         );
         let slot_vamp_pipeline = mk_pipe("slot_vamp_detect", &slot_vamp_shader, "slot_vamp_detect");
         let slot_mmse_pipeline = mk_pipe("slot_mmse_detect", &slot_vamp_shader, "slot_mmse_detect");
+        let ep_fast32_pipeline = mk_pipe("ep_detect_fast32", &ep_fast32_shader, "ep_detect_fast32");
         let ep_pipeline = mk_pipe("ep_detect", &ep_shader, "ep_detect");
+        let ldpc_fast640_pipeline =
+            mk_pipe("ldpc_bp_fast640", &ldpc_fast640_shader, "ldpc_bp_fast640");
         let ldpc_lds_pipeline = mk_pipe("ldpc_bp_lds", &ldpc_shader, "ldpc_bp_lds");
         let ldpc_global_pipeline = mk_pipe("ldpc_bp_global", &ldpc_shader, "ldpc_bp_global");
         let chest_ls_pipeline = mk_pipe("ofdm_chest_ls", &chest_shader, "ofdm_chest_ls");
@@ -512,12 +590,15 @@ impl GpuMimoEngine {
             slot_mmse_fast32_pipeline,
             slot_vamp_pipeline,
             slot_mmse_pipeline,
+            ep_fast32_pipeline,
             ep_pipeline,
+            ldpc_fast640_pipeline,
             ldpc_lds_pipeline,
             ldpc_global_pipeline,
             chest_ls_pipeline,
             chest_interp_pipeline,
             deinterleave_pipeline,
+            ldpc_cache: Mutex::new(LdpcBufferCache::default()),
         })
     }
 
@@ -564,6 +645,67 @@ impl GpuMimoEngine {
         drop(data);
         staging.unmap();
         Ok(out)
+    }
+
+    fn readback_pair<T1: Pod, T2: Pod>(
+        &self,
+        src1: &wgpu::Buffer,
+        count1: usize,
+        src2: &wgpu::Buffer,
+        count2: usize,
+    ) -> Result<(Vec<T1>, Vec<T2>)> {
+        let len1 = (count1 * std::mem::size_of::<T1>()) as u64;
+        let len2 = (count2 * std::mem::size_of::<T2>()) as u64;
+        let st1 = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback-pair-1"),
+            size: len1,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let st2 = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback-pair-2"),
+            size: len2,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("readback-pair-copy"),
+            });
+        enc.copy_buffer_to_buffer(src1, 0, &st1, 0, len1);
+        enc.copy_buffer_to_buffer(src2, 0, &st2, 0, len2);
+        self.queue.submit(Some(enc.finish()));
+
+        let s1 = st1.slice(..);
+        let s2 = st2.slice(..);
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        s1.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx1.send(r);
+        });
+        s2.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx2.send(r);
+        });
+        self.sync()?;
+        rx1.recv()
+            .context("Readback pair 1 closed")?
+            .context("Readback pair 1 map failed")?;
+        rx2.recv()
+            .context("Readback pair 2 closed")?
+            .context("Readback pair 2 map failed")?;
+
+        let d1 = s1.get_mapped_range().context("Failed to map pair 1")?;
+        let out1: Vec<T1> = bytemuck::cast_slice(&d1).to_vec();
+        drop(d1);
+        st1.unmap();
+
+        let d2 = s2.get_mapped_range().context("Failed to map pair 2")?;
+        let out2: Vec<T2> = bytemuck::cast_slice(&d2).to_vec();
+        drop(d2);
+        st2.unmap();
+
+        Ok((out1, out2))
     }
 
     fn make_eig_pipeline_and_bg(
@@ -1885,9 +2027,14 @@ impl GpuMimoEngine {
                 },
             ],
         });
+        let ep_pipe = if n <= 32 {
+            &self.ep_fast32_pipeline
+        } else {
+            &self.ep_pipeline
+        };
         let ep_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("c4_epbg"),
-            layout: &self.ep_pipeline.get_bind_group_layout(0),
+            layout: &ep_pipe.get_bind_group_layout(0),
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -2027,7 +2174,7 @@ impl GpuMimoEngine {
                 pass.set_bind_group(0, &rhs_slot_bg, &[]);
                 pass.dispatch_workgroups(num_channels as u32, 1, 1);
 
-                pass.set_pipeline(&self.ep_pipeline);
+                pass.set_pipeline(ep_pipe);
                 pass.set_bind_group(0, &ep_bg, &[]);
                 pass.dispatch_workgroups(num_symbols as u32, 1, 1);
             }
@@ -2337,8 +2484,12 @@ impl GpuMimoEngine {
                 let compute_time = t0.elapsed();
 
                 let tr = Instant::now();
-                let bits_u32 = self.readback_vec::<u32>(&out_bits_buf, total_bits)?;
-                let llrs = self.readback_vec::<f32>(&out_llrs_buf, total_bits)?;
+                let (bits_u32, llrs) = self.readback_pair::<u32, f32>(
+                    &out_bits_buf,
+                    total_bits,
+                    &out_llrs_buf,
+                    total_bits,
+                )?;
                 Ok(GpuBatchOutput {
                     bits: bits_u32.into_iter().map(|b| (b & 1) as u8).collect(),
                     llrs,
@@ -2473,9 +2624,14 @@ impl GpuMimoEngine {
                         },
                     ],
                 });
+                let ep_pipe = if n <= 32 {
+                    &self.ep_fast32_pipeline
+                } else {
+                    &self.ep_pipeline
+                };
                 let ep_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("ep_bg"),
-                    layout: &self.ep_pipeline.get_bind_group_layout(0),
+                    layout: &ep_pipe.get_bind_group_layout(0),
                     entries: &[
                         wgpu::BindGroupEntry {
                             binding: 0,
@@ -2516,7 +2672,7 @@ impl GpuMimoEngine {
                     pass.set_bind_group(0, &rhs_slot_bg, &[]);
                     pass.dispatch_workgroups(num_channels as u32, 1, 1);
 
-                    pass.set_pipeline(&self.ep_pipeline);
+                    pass.set_pipeline(ep_pipe);
                     pass.set_bind_group(0, &ep_bg, &[]);
                     pass.dispatch_workgroups(num_symbols as u32, 1, 1);
                 }
@@ -2525,8 +2681,12 @@ impl GpuMimoEngine {
                 let compute_time = t0.elapsed();
 
                 let tr = Instant::now();
-                let bits_u32 = self.readback_vec::<u32>(&out_bits_buf, total_bits)?;
-                let llrs = self.readback_vec::<f32>(&out_llrs_buf, total_bits)?;
+                let (bits_u32, llrs) = self.readback_pair::<u32, f32>(
+                    &out_bits_buf,
+                    total_bits,
+                    &out_llrs_buf,
+                    total_bits,
+                )?;
                 Ok(GpuBatchOutput {
                     bits: bits_u32.into_iter().map(|b| (b & 1) as u8).collect(),
                     llrs,
@@ -2803,8 +2963,9 @@ impl GpuMimoEngine {
 
     /// Decode a batch of LDPC codewords on GPU using Normalized Min-Sum Belief Propagation.
     ///
-    /// Automatically dispatches the All-LDS zero-VRAM-traffic kernel (`N <= 1024, E <= 4608`)
-    /// or the arbitrary-length global scratch kernel (`N > 1024`, e.g. full 5G NR BG1).
+    /// Automatically dispatches the compact fast640 All-LDS kernel (`N <= 640, E <= 2560`),
+    /// All-LDS kernel (`N <= 1024, E <= 4608`), or arbitrary-length global scratch kernel
+    /// (`N > 1024`, e.g. full 5G NR BG1/BG2), reusing cached GPU graph & staging buffers across calls.
     pub fn decode_ldpc_batch(
         &self,
         graph: &LdpcGraphCsr,
@@ -2817,65 +2978,138 @@ impl GpuMimoEngine {
         ensure!(num_codewords > 0 && num_codewords <= 65_535);
         ensure!(in_llrs.len() == num_codewords * graph.n);
 
-        let (packed, off_ev, off_vp, off_ve) = graph.pack_u32();
-        let use_lds = graph.n <= 1024 && graph.num_edges <= 4608;
-
-        let graph_buf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("ldpc_graph"),
-                contents: bytemuck::cast_slice(&packed),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-        let llr_buf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("ldpc_in_llrs"),
-                contents: bytemuck::cast_slice(in_llrs),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
         let total_bits = num_codewords * graph.n;
-        let out_bits_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ldpc_out_bits"),
-            size: (total_bits * 4) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let out_conv_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ldpc_out_conv"),
-            size: (num_codewords * 4) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let ldpc_params = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("ldpc_params"),
-                contents: bytemuck::bytes_of(&LdpcParams {
-                    n: graph.n as u32,
-                    m: graph.m as u32,
-                    num_edges: graph.num_edges as u32,
-                    num_codewords: num_codewords as u32,
-                    max_iters,
-                    norm_factor,
-                    off_edge_var: off_ev,
-                    off_var_ptr: off_vp,
-                    off_var_edges: off_ve,
-                    _pad0: 0,
-                    _pad1: 0,
-                    _pad2: 0,
-                }),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
+        let words_per_cw = graph.n.div_ceil(32);
+        let total_bit_words = num_codewords * words_per_cw;
+        let total_edges = num_codewords * graph.num_edges;
+        let use_fast640 = graph.n <= 640 && graph.num_edges <= 2560;
+        let use_lds = graph.n <= 1024 && graph.num_edges <= 4608;
+        let g_key = (graph.n, graph.m, graph.num_edges, ldpc_graph_hash(graph));
 
-        let (pipe, bg, _g_post_keep, _g_c2v_keep) = if use_lds {
+        let mut cache = self
+            .ldpc_cache
+            .lock()
+            .map_err(|_| anyhow::anyhow!("LDPC buffer cache lock poisoned"))?;
+
+        if cache.graph_key != Some(g_key) {
+            let (packed, off_ev, off_vp, off_ve) = graph.pack_u32();
+            cache.graph_buf = Some(self.device.create_buffer_init(
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("ldpc_graph_cached"),
+                    contents: bytemuck::cast_slice(&packed),
+                    usage: wgpu::BufferUsages::STORAGE,
+                },
+            ));
+            cache.graph_offsets = (off_ev, off_vp, off_ve);
+            cache.graph_key = Some(g_key);
+        }
+        let (off_ev, off_vp, off_ve) = cache.graph_offsets;
+
+        if cache.params_buf.is_none() {
+            cache.params_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ldpc_params_cached"),
+                size: std::mem::size_of::<LdpcParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        if cache.llr_cap < total_bits {
+            cache.llr_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ldpc_in_llrs_cached"),
+                size: (total_bits * 4) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            cache.llr_cap = total_bits;
+        }
+        if cache.bits_cap < total_bit_words {
+            cache.out_bits_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ldpc_out_bits_cached"),
+                size: (total_bit_words * 4) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }));
+            cache.bits_staging = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ldpc_bits_staging_cached"),
+                size: (total_bit_words * 4) as u64,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            cache.bits_cap = total_bit_words;
+        }
+        if cache.conv_cap < num_codewords {
+            cache.out_conv_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ldpc_out_conv_cached"),
+                size: (num_codewords * 4) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }));
+            cache.conv_staging = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ldpc_conv_staging_cached"),
+                size: (num_codewords * 4) as u64,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            cache.conv_cap = num_codewords;
+        }
+        if !use_lds {
+            if cache.g_post_cap < total_bits {
+                cache.g_post_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ldpc_g_post_cached"),
+                    size: (total_bits * 4) as u64,
+                    usage: wgpu::BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                }));
+                cache.g_post_cap = total_bits;
+            }
+            if cache.g_c2v_cap < total_edges {
+                cache.g_c2v_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ldpc_g_c2v_cached"),
+                    size: (total_edges * 4) as u64,
+                    usage: wgpu::BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                }));
+                cache.g_c2v_cap = total_edges;
+            }
+        }
+
+        let params_buf = cache.params_buf.as_ref().expect("params");
+        let graph_buf = cache.graph_buf.as_ref().expect("graph");
+        let llr_buf = cache.llr_buf.as_ref().expect("llr");
+        let out_bits_buf = cache.out_bits_buf.as_ref().expect("bits");
+        let out_conv_buf = cache.out_conv_buf.as_ref().expect("conv");
+        let bits_staging = cache.bits_staging.as_ref().expect("bits_staging");
+        let conv_staging = cache.conv_staging.as_ref().expect("conv_staging");
+
+        self.queue.write_buffer(
+            params_buf,
+            0,
+            bytemuck::bytes_of(&LdpcParams {
+                n: graph.n as u32,
+                m: graph.m as u32,
+                num_edges: graph.num_edges as u32,
+                num_codewords: num_codewords as u32,
+                max_iters,
+                norm_factor,
+                off_edge_var: off_ev,
+                off_var_ptr: off_vp,
+                off_var_edges: off_ve,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            }),
+        );
+        self.queue
+            .write_buffer(llr_buf, 0, bytemuck::cast_slice(in_llrs));
+
+        let (pipe, bg) = if use_fast640 {
             let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("ldpc_lds_bg"),
-                layout: &self.ldpc_lds_pipeline.get_bind_group_layout(0),
+                label: Some("ldpc_fast640_bg"),
+                layout: &self.ldpc_fast640_pipeline.get_bind_group_layout(0),
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: ldpc_params.as_entire_binding(),
+                        resource: params_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -2895,27 +3129,45 @@ impl GpuMimoEngine {
                     },
                 ],
             });
-            (&self.ldpc_lds_pipeline, bg, None, None)
+            (&self.ldpc_fast640_pipeline, bg)
+        } else if use_lds {
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ldpc_lds_bg"),
+                layout: &self.ldpc_lds_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: graph_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: llr_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: out_bits_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: out_conv_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            (&self.ldpc_lds_pipeline, bg)
         } else {
-            let g_post = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("ldpc_g_post"),
-                size: (total_bits * 4) as u64,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            });
-            let g_c2v = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("ldpc_g_c2v"),
-                size: (num_codewords * graph.num_edges * 4) as u64,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            });
+            let g_post = cache.g_post_buf.as_ref().expect("g_post");
+            let g_c2v = cache.g_c2v_buf.as_ref().expect("g_c2v");
             let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("ldpc_global_bg"),
                 layout: &self.ldpc_global_pipeline.get_bind_group_layout(0),
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: ldpc_params.as_entire_binding(),
+                        resource: params_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -2943,28 +3195,30 @@ impl GpuMimoEngine {
                     },
                 ],
             });
-            (&self.ldpc_global_pipeline, bg, Some(g_post), Some(g_c2v))
+            (&self.ldpc_global_pipeline, bg)
         };
 
-        let dispatch = || -> Result<Duration> {
-            let t0 = Instant::now();
-            let mut enc = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("ldpc-bp"),
-                });
-            {
-                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-                pass.set_pipeline(pipe);
-                pass.set_bind_group(0, &bg, &[]);
-                pass.dispatch_workgroups(num_codewords as u32, 1, 1);
-            }
-            self.queue.submit(Some(enc.finish()));
-            self.sync()?;
-            Ok(t0.elapsed())
-        };
+        let bits_bytes = (total_bit_words * 4) as u64;
+        let conv_bytes = (num_codewords * 4) as u64;
 
-        let compute_time = if warmup {
+        let (compute_time, readback_time) = if warmup {
+            let dispatch = || -> Result<Duration> {
+                let t0 = Instant::now();
+                let mut enc = self
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("ldpc-bp"),
+                    });
+                {
+                    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                    pass.set_pipeline(pipe);
+                    pass.set_bind_group(0, &bg, &[]);
+                    pass.dispatch_workgroups(num_codewords as u32, 1, 1);
+                }
+                self.queue.submit(Some(enc.finish()));
+                self.sync()?;
+                Ok(t0.elapsed())
+            };
             for _ in 0..3 {
                 let _ = dispatch()?;
             }
@@ -2973,21 +3227,88 @@ impl GpuMimoEngine {
                 *slot = dispatch()?;
             }
             s.sort_unstable();
-            s[2]
+            let tr = Instant::now();
+            let mut enc = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("ldpc-copy"),
+                });
+            enc.copy_buffer_to_buffer(out_bits_buf, 0, bits_staging, 0, bits_bytes);
+            enc.copy_buffer_to_buffer(out_conv_buf, 0, conv_staging, 0, conv_bytes);
+            self.queue.submit(Some(enc.finish()));
+            (s[2], tr.elapsed())
         } else {
-            dispatch()?
+            // Single fused submit: compute + staging copies -> ONE GPU-CPU sync!
+            let t0 = Instant::now();
+            let mut enc = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("ldpc-bp-fused"),
+                });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups(num_codewords as u32, 1, 1);
+            }
+            enc.copy_buffer_to_buffer(out_bits_buf, 0, bits_staging, 0, bits_bytes);
+            enc.copy_buffer_to_buffer(out_conv_buf, 0, conv_staging, 0, conv_bytes);
+            self.queue.submit(Some(enc.finish()));
+            (t0.elapsed(), Duration::ZERO)
         };
 
-        let tr = Instant::now();
-        let bits_u32 = self.readback_vec::<u32>(&out_bits_buf, total_bits)?;
-        let conv_u32 = self.readback_vec::<u32>(&out_conv_buf, num_codewords)?;
-        let readback_time = tr.elapsed();
+        let tr_map = Instant::now();
+        let b_slice = bits_staging.slice(..bits_bytes);
+        let c_slice = conv_staging.slice(..conv_bytes);
+        let (tx_b, rx_b) = std::sync::mpsc::channel();
+        let (tx_c, rx_c) = std::sync::mpsc::channel();
+        b_slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx_b.send(res);
+        });
+        c_slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx_c.send(res);
+        });
+        self.sync()?;
+        rx_b.recv()
+            .context("LDPC bits readback channel closed")?
+            .context("LDPC bits map_async failed")?;
+        rx_c.recv()
+            .context("LDPC conv readback channel closed")?
+            .context("LDPC conv map_async failed")?;
+
+        let b_data = b_slice
+            .get_mapped_range()
+            .context("Failed to map LDPC bits")?;
+        let bits = unpack_ldpc_bits(
+            bytemuck::cast_slice::<u8, u32>(&b_data),
+            num_codewords,
+            graph.n,
+        );
+        drop(b_data);
+        bits_staging.unmap();
+
+        let c_data = c_slice
+            .get_mapped_range()
+            .context("Failed to map LDPC conv")?;
+        let converged: Vec<bool> = bytemuck::cast_slice::<u8, u32>(&c_data)
+            .iter()
+            .map(|&c| c != 0)
+            .collect();
+        drop(c_data);
+        conv_staging.unmap();
+
+        let map_elapsed = tr_map.elapsed();
+        let (final_compute, final_readback) = if warmup {
+            (compute_time, readback_time + map_elapsed)
+        } else {
+            (compute_time + map_elapsed, Duration::ZERO)
+        };
 
         Ok(GpuLdpcOutput {
-            bits: bits_u32.into_iter().map(|b| (b & 1) as u8).collect(),
-            converged: conv_u32.into_iter().map(|c| c != 0).collect(),
-            compute_time,
-            readback_time,
+            bits,
+            converged,
+            compute_time: final_compute,
+            readback_time: final_readback,
         })
     }
 
@@ -3327,9 +3648,11 @@ impl GpuMimoEngine {
                 contents: bytemuck::cast_slice(&packed_graph),
                 usage: wgpu::BufferUsages::STORAGE,
             });
+        let words_per_cw = n_code.div_ceil(32);
+        let total_bit_words = num_codewords * words_per_cw;
         let dec_bits_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("phy_dbits"),
-            size: (total_bits * 4) as u64,
+            size: (total_bit_words * 4) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
@@ -3561,15 +3884,20 @@ impl GpuMimoEngine {
         } else {
             &self.slot_vamp_pipeline
         };
+        let ep_pipe = if n_real <= 32 {
+            &self.ep_fast32_pipeline
+        } else {
+            &self.ep_pipeline
+        };
         let slot_det_pipe = match cfg.detector {
             PhyDetectorKind::SlotMmse => slot_mmse_pipe,
             PhyDetectorKind::SlotVamp => slot_vamp_pipe,
-            PhyDetectorKind::Ep => &self.ep_pipeline,
+            PhyDetectorKind::Ep => ep_pipe,
         };
         let slot_det_bg = if cfg.detector == PhyDetectorKind::Ep {
             self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("phy_epbg"),
-                layout: &self.ep_pipeline.get_bind_group_layout(0),
+                layout: &ep_pipe.get_bind_group_layout(0),
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
@@ -3644,8 +3972,37 @@ impl GpuMimoEngine {
             ],
         });
 
+        let use_fast640_ldpc = graph.n <= 640 && graph.num_edges <= 2560;
         let use_lds_ldpc = graph.n <= 1024 && graph.num_edges <= 4608;
-        let (ldpc_pipe, ldpc_bg, _gp_keep, _gc_keep) = if use_lds_ldpc {
+        let (ldpc_pipe, ldpc_bg, _gp_keep, _gc_keep) = if use_fast640_ldpc {
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("phy_ldpc_fast640"),
+                layout: &self.ldpc_fast640_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: ldpc_params.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: graph_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: cw_llrs_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: dec_bits_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: dec_conv_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            (&self.ldpc_fast640_pipeline, bg, None, None)
+        } else if use_lds_ldpc {
             let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("phy_ldpc_lds"),
                 layout: &self.ldpc_lds_pipeline.get_bind_group_layout(0),
@@ -3827,8 +4184,12 @@ impl GpuMimoEngine {
         let ldpc_time = time_stage(&run_ldpc)?;
 
         let tr = Instant::now();
-        let dec_bits_u32 = self.readback_vec::<u32>(&dec_bits_buf, total_bits)?;
-        let dec_conv_u32 = self.readback_vec::<u32>(&dec_conv_buf, num_codewords)?;
+        let (dec_bits_packed, dec_conv_u32) = self.readback_pair::<u32, u32>(
+            &dec_bits_buf,
+            total_bit_words,
+            &dec_conv_buf,
+            num_codewords,
+        )?;
         let cw_llrs = self.readback_vec::<f32>(&cw_llrs_buf, total_bits)?;
         let h_est_c = if override_a_real.is_none() {
             self.readback_vec::<f32>(&h_est_buf, h_est_len)?
@@ -3838,7 +4199,7 @@ impl GpuMimoEngine {
         let readback_time = tr.elapsed();
 
         Ok(GpuPhyRxOutput {
-            decoded_bits: dec_bits_u32.into_iter().map(|b| (b & 1) as u8).collect(),
+            decoded_bits: unpack_ldpc_bits(&dec_bits_packed, num_codewords, n_code),
             converged: dec_conv_u32.into_iter().map(|c| c != 0).collect(),
             h_est_c,
             cw_llrs,

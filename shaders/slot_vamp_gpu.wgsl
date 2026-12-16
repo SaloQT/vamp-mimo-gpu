@@ -26,8 +26,8 @@ struct SlotParams {
 @group(0) @binding(4) var<storage, read_write> out_bits: array<u32>; // [total_bits]
 @group(0) @binding(5) var<storage, read_write> out_llrs: array<f32>; // [total_bits]
 
-// ~27 KB total LDS (fits inside WebGPU 32 KB limit for all N <= 64)
-var<workgroup> s_v: array<f32, 4096>;      // 16 KB: channel eigenbasis V pinned in LDS!
+// ~27.3 KB total LDS (stride 65 on s_v eliminates all 32-way LDS bank conflicts!)
+var<workgroup> s_v: array<f32, 4160>;      // 64 * 65 = 16.6 KB: channel eigenbasis V pinned in LDS!
 var<workgroup> s_lam: array<f32, 64>;      // 256 B
 var<workgroup> s_bproj: array<f32, 448>;   // 7 * 64 = 1.75 KB
 var<workgroup> s_r2: array<f32, 448>;      // 7 * 64 = 1.75 KB
@@ -183,7 +183,9 @@ fn slot_vamp_detect(
         var idx = tid;
         loop {
             if (idx >= total_v) { break; }
-            s_v[idx] = v_mats[v_base + idx];
+            let r = idx / n;
+            let c = idx - r * n;
+            s_v[r * 65u + c] = v_mats[v_base + idx];
             idx = idx + 64u;
         }
         if (tid < n) {
@@ -212,7 +214,7 @@ fn slot_vamp_detect(
     var g_jj = 1.0;
     if (valid_ch && tid < n) {
         var diag_val = 0.0;
-        let row_off = tid * n;
+        let row_off = tid * 65u;
         for (var k: u32 = 0u; k < n; k = k + 1u) {
             let vjk = s_v[row_off + k];
             diag_val = fma(vjk * vjk, s_lam[k], diag_val);
@@ -256,7 +258,7 @@ fn slot_vamp_detect(
             var a0 = 0.0; var a1 = 0.0; var a2 = 0.0; var a3 = 0.0;
             var a4 = 0.0; var a5 = 0.0; var a6 = 0.0;
             for (var r: u32 = 0u; r < n; r = r + 1u) {
-                let vrk = s_v[r * n + tid];
+                let vrk = s_v[r * 65u + tid];
                 a0 = fma(vrk, s_buf[0u * 64u + r], a0);
                 a1 = fma(vrk, s_buf[1u * 64u + r], a1);
                 a2 = fma(vrk, s_buf[2u * 64u + r], a2);
@@ -283,7 +285,7 @@ fn slot_vamp_detect(
                 var p0 = 0.0; var p1 = 0.0; var p2 = 0.0; var p3 = 0.0;
                 var p4 = 0.0; var p5 = 0.0; var p6 = 0.0;
                 for (var r: u32 = 0u; r < n; r = r + 1u) {
-                    let vrk = s_v[r * n + tid];
+                    let vrk = s_v[r * 65u + tid];
                     p0 = fma(vrk, s_r2[0u * 64u + r], p0);
                     p1 = fma(vrk, s_r2[1u * 64u + r], p1);
                     p2 = fma(vrk, s_r2[2u * 64u + r], p2);
@@ -337,7 +339,7 @@ fn slot_vamp_detect(
             var q0 = 0.0; var q1 = 0.0; var q2 = 0.0; var q3 = 0.0;
             var q4 = 0.0; var q5 = 0.0; var q6 = 0.0;
             if (tile_active && tid < n) {
-                let row_off = tid * n;
+                let row_off = tid * 65u;
                 for (var k: u32 = 0u; k < n; k = k + 1u) {
                     let vjk = s_v[row_off + k];
                     q0 = fma(vjk, s_buf[0u * 64u + k], q0);
@@ -504,8 +506,8 @@ fn slot_vamp_detect(
                 workgroupBarrier();
                 stride = stride >> 1u;
             }
-            if (tile_active && tid < 7u && it >= 3u && s_done[tid] == 0u) {
-                if (s_red[tid * 64u] < 1e-8 * f32(n)) {
+            if (tile_active && tid < 7u && it >= 2u && s_done[tid] == 0u) {
+                if (s_red[tid * 64u] < 1e-5 * f32(n)) {
                     s_done[tid] = 2u;
                 }
             }
@@ -533,7 +535,7 @@ fn slot_vamp_detect(
                     var u0 = 0.0; var u1 = 0.0; var u2 = 0.0; var u3 = 0.0;
                     var u4 = 0.0; var u5 = 0.0; var u6 = 0.0;
                     for (var r: u32 = 0u; r < n; r = r + 1u) {
-                        let vrk = s_v[r * n + tid];
+                        let vrk = s_v[r * 65u + tid];
                         u0 = fma(vrk, s_buf[0u * 64u + r], u0);
                         u1 = fma(vrk, s_buf[1u * 64u + r], u1);
                         u2 = fma(vrk, s_buf[2u * 64u + r], u2);
@@ -603,7 +605,9 @@ fn slot_vamp_detect(
                     s_all_done = 1u;
                 }
             }
-            workgroupBarrier();
+            if (workgroupUniformLoad(&s_all_done) != 0u) {
+                break;
+            }
         }
 
         // Write hard bits & calibrated VAMP soft LLRs from the best-objective iterate per symbol
@@ -642,7 +646,9 @@ fn slot_mmse_detect(
         var idx = tid;
         loop {
             if (idx >= total_v) { break; }
-            s_v[idx] = v_mats[v_base + idx];
+            let r = idx / n;
+            let c = idx - r * n;
+            s_v[r * 65u + c] = v_mats[v_base + idx];
             idx = idx + 64u;
         }
         if (tid < n) {
@@ -656,7 +662,7 @@ fn slot_mmse_detect(
     var eff_prec_j = 1.0;
     if (valid_ch && tid < n) {
         var d_inv = 0.0;
-        let row_off = tid * n;
+        let row_off = tid * 65u;
         for (var k: u32 = 0u; k < n; k = k + 1u) {
             let vjk = s_v[row_off + k];
             d_inv = fma(vjk * vjk, s_lam[k], d_inv);
@@ -683,7 +689,7 @@ fn slot_mmse_detect(
             var a0 = 0.0; var a1 = 0.0; var a2 = 0.0; var a3 = 0.0;
             var a4 = 0.0; var a5 = 0.0; var a6 = 0.0;
             for (var r: u32 = 0u; r < n; r = r + 1u) {
-                let vrk = s_v[r * n + tid];
+                let vrk = s_v[r * 65u + tid];
                 a0 = fma(vrk, s_buf[0u * 64u + r], a0);
                 a1 = fma(vrk, s_buf[1u * 64u + r], a1);
                 a2 = fma(vrk, s_buf[2u * 64u + r], a2);
@@ -706,7 +712,7 @@ fn slot_mmse_detect(
         if (valid_ch && tid < n) {
             var q0 = 0.0; var q1 = 0.0; var q2 = 0.0; var q3 = 0.0;
             var q4 = 0.0; var q5 = 0.0; var q6 = 0.0;
-            let row_off = tid * n;
+            let row_off = tid * 65u;
             for (var k: u32 = 0u; k < n; k = k + 1u) {
                 let vjk = s_v[row_off + k];
                 q0 = fma(vjk, s_bproj[0u * 64u + k], q0);

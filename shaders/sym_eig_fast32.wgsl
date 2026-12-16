@@ -16,8 +16,9 @@ struct EigParams {
 @group(0) @binding(2) var<storage, read_write> v_mats: array<f32>;   // [num_channels, n, n]
 @group(0) @binding(3) var<storage, read_write> lam_vecs: array<f32>; // [num_channels, n]
 
-var<workgroup> s_a: array<f32, 1024>;  // 4 KB
-var<workgroup> s_vt: array<f32, 1024>; // 4 KB
+// Bank-conflict-free stride 33 (32 * 33 = 1056 floats = 4.2 KB each -> 0 bank conflicts on row & col access!)
+var<workgroup> s_a: array<f32, 1056>;
+var<workgroup> s_vt: array<f32, 1056>;
 var<workgroup> s_p: array<u32, 16>;
 var<workgroup> s_q: array<u32, 16>;
 var<workgroup> s_c: array<f32, 16>;
@@ -47,8 +48,8 @@ fn jacobi_eigen_fast32(
             if (idx >= total) { break; }
             let r = idx / n;
             let c = idx - r * n;
-            s_a[idx] = g_mats[mat_base + idx];
-            s_vt[idx] = select(0.0, 1.0, r == c);
+            s_a[r * 33u + c] = g_mats[mat_base + idx];
+            s_vt[r * 33u + c] = select(0.0, 1.0, r == c);
             idx = idx + 64u;
         }
     }
@@ -84,12 +85,12 @@ fn jacobi_eigen_fast32(
                 s_q[tid] = q;
 
                 if (is_active) {
-                    let apq = s_a[p * n + q];
+                    let apq = s_a[p * 33u + q];
                     let abs_apq = abs(apq);
                     sweep_max_off = max(sweep_max_off, abs_apq);
                     if (abs_apq > 1e-6) {
-                        let app = s_a[p * n + p];
-                        let aqq = s_a[q * n + q];
+                        let app = s_a[p * 33u + p];
+                        let aqq = s_a[q * 33u + q];
                         let tau = (aqq - app) / (2.0 * apq);
                         let t = select(
                             -1.0 / (-tau + sqrt(1.0 + tau * tau)),
@@ -115,8 +116,8 @@ fn jacobi_eigen_fast32(
                 let q = s_q[my_pair];
                 let c = s_c[my_pair];
                 let s = s_s[my_pair];
-                let lp = p * n;
-                let lq = q * n;
+                let lp = p * 33u;
+                let lq = q * 33u;
                 var col = my_lane;
                 loop {
                     if (col >= n) { break; }
@@ -143,7 +144,7 @@ fn jacobi_eigen_fast32(
                 var row = my_lane;
                 loop {
                     if (row >= n) { break; }
-                    let off = row * n;
+                    let off = row * 33u;
                     let arp = s_a[off + p];
                     let arq = s_a[off + q];
                     s_a[off + p] = c * arp - s * arq;
@@ -156,8 +157,8 @@ fn jacobi_eigen_fast32(
             if (is_active && tid < half_n && s_rot[tid] == 1u) {
                 let p = s_p[tid];
                 let q = s_q[tid];
-                s_a[p * n + q] = 0.0;
-                s_a[q * n + p] = 0.0;
+                s_a[p * 33u + q] = 0.0;
+                s_a[q * 33u + p] = 0.0;
             }
             workgroupBarrier();
         }
@@ -176,20 +177,22 @@ fn jacobi_eigen_fast32(
         if (tid == 0u && s_max_off[0] < 1e-5) {
             s_done = 1u;
         }
-        workgroupBarrier();
+        if (workgroupUniformLoad(&s_done) != 0u) {
+            break;
+        }
     }
 
     // 3. Single coalesced write of eigenvalues and transposed V (from s_vt) to VRAM
     if (valid_ch) {
         if (tid < n) {
-            lam_vecs[vec_base + tid] = max(s_a[tid * n + tid], 0.0);
+            lam_vecs[vec_base + tid] = max(s_a[tid * 33u + tid], 0.0);
         }
         var idx = tid;
         loop {
             if (idx >= total) { break; }
             let r = idx / n;
             let c = idx - r * n;
-            v_mats[mat_base + r * n + c] = s_vt[c * n + r];
+            v_mats[mat_base + r * n + c] = s_vt[c * 33u + r];
             idx = idx + 64u;
         }
     }

@@ -22,17 +22,20 @@ struct EpParams {
 @group(0) @binding(3) var<storage, read_write> out_bits: array<u32>; // [total_bits]
 @group(0) @binding(4) var<storage, read_write> out_llrs: array<f32>; // [total_bits]
 
-// ~18 KB total LDS
-var<workgroup> s_l: array<f32, 4096>;     // 16 KB: holds Q -> L -> L^-1 in-place!
+// ~19.4 KB total LDS (stride 65 eliminates all 32-way LDS bank conflicts!)
+var<workgroup> s_l: array<f32, 4160>;     // 64 * 65 = 16.6 KB: holds Q -> L -> L^-1 in-place!
 var<workgroup> s_bvec: array<f32, 64>;
 var<workgroup> s_ep_lam: array<f32, 64>;  // per-stream site precision Lambda_j
 var<workgroup> s_ep_gam: array<f32, 64>;  // per-stream site natural mean gamma_j
 var<workgroup> s_rhs: array<f32, 64>;
 var<workgroup> s_mu: array<f32, 64>;
+var<workgroup> s_mu_prev: array<f32, 64>;
 var<workgroup> s_row_tmp: array<f32, 64>;
 var<workgroup> s_tcav: array<f32, 64>;
 var<workgroup> s_taucav: array<f32, 64>;
 var<workgroup> s_inv_diag: f32;
+var<workgroup> s_max_diff: array<f32, 64>;
+var<workgroup> s_done: u32;
 
 fn pam_size(cid: u32) -> u32 {
     if (cid <= 1u) { return 2u; }
@@ -95,11 +98,18 @@ fn ep_detect(
         s_ep_gam[tid] = 0.0;
         s_tcav[tid] = 0.0;
         s_taucav[tid] = 1.0;
+        s_mu_prev[tid] = 0.0;
+    }
+    if (tid == 0u) {
+        s_done = select(1u, 0u, valid);
     }
     workgroupBarrier();
 
     for (var it: u32 = 0u; it < params.ep_iters; it = it + 1u) {
-        // 1. Form Q = gamma_w * G + diag(Lambda) in s_l (LDS) and rhs = gamma_w * b + gamma
+        if (workgroupUniformLoad(&s_done) != 0u) {
+            break;
+        }
+        // 1. Form Q = gamma_w * G + diag(Lambda) in s_l (bank-conflict-free stride 65)
         if (valid) {
             var idx = tid;
             loop {
@@ -110,7 +120,7 @@ fn ep_detect(
                 if (r == c) {
                     val = val + s_ep_lam[r];
                 }
-                s_l[idx] = val;
+                s_l[r * 65u + c] = val;
                 idx = idx + 64u;
             }
             if (tid < n) {
@@ -122,22 +132,22 @@ fn ep_detect(
         // 2. Parallel In-Place Cholesky Q = L L^T in LDS
         for (var k: u32 = 0u; k < n; k = k + 1u) {
             if (valid && tid == 0u) {
-                let lkk = sqrt(max(s_l[k * n + k], 1e-8));
-                s_l[k * n + k] = lkk;
+                let lkk = sqrt(max(s_l[k * 65u + k], 1e-8));
+                s_l[k * 65u + k] = lkk;
                 s_inv_diag = 1.0 / lkk;
             }
             workgroupBarrier();
 
             if (valid && tid > k && tid < n) {
-                s_l[tid * n + k] = s_l[tid * n + k] * s_inv_diag;
+                s_l[tid * 65u + k] = s_l[tid * 65u + k] * s_inv_diag;
             }
             workgroupBarrier();
 
             if (valid && tid > k && tid < n) {
-                let lik = s_l[tid * n + k];
-                let row_i = tid * n;
+                let row_i = tid * 65u;
+                let lik = s_l[row_i + k];
                 for (var j: u32 = k + 1u; j <= tid; j = j + 1u) {
-                    s_l[row_i + j] = fma(-lik, s_l[j * n + k], s_l[row_i + j]);
+                    s_l[row_i + j] = fma(-lik, s_l[j * 65u + k], s_l[row_i + j]);
                 }
             }
             workgroupBarrier();
@@ -146,22 +156,22 @@ fn ep_detect(
         // 3. Forward substitution L y = rhs, then backward substitution L^T mu = y
         for (var k: u32 = 0u; k < n; k = k + 1u) {
             if (valid && tid == 0u) {
-                s_rhs[k] = s_rhs[k] / s_l[k * n + k];
+                s_rhs[k] = s_rhs[k] / s_l[k * 65u + k];
             }
             workgroupBarrier();
             if (valid && tid > k && tid < n) {
-                s_rhs[tid] = fma(-s_l[tid * n + k], s_rhs[k], s_rhs[tid]);
+                s_rhs[tid] = fma(-s_l[tid * 65u + k], s_rhs[k], s_rhs[tid]);
             }
             workgroupBarrier();
         }
         for (var rk: u32 = 0u; rk < n; rk = rk + 1u) {
             let k = (n - 1u) - rk;
             if (valid && tid == 0u) {
-                s_mu[k] = s_rhs[k] / s_l[k * n + k];
+                s_mu[k] = s_rhs[k] / s_l[k * 65u + k];
             }
             workgroupBarrier();
             if (valid && tid < k) {
-                s_rhs[tid] = fma(-s_l[k * n + tid], s_mu[k], s_rhs[tid]);
+                s_rhs[tid] = fma(-s_l[k * 65u + tid], s_mu[k], s_rhs[tid]);
             }
             workgroupBarrier();
         }
@@ -170,79 +180,96 @@ fn ep_detect(
         for (var i: u32 = 0u; i < n; i = i + 1u) {
             if (valid && tid < i) {
                 var sum = 0.0;
-                let row_i = i * n;
+                let row_i = i * 65u;
                 for (var k: u32 = tid; k < i; k = k + 1u) {
-                    sum = fma(s_l[row_i + k], s_l[k * n + tid], sum);
+                    sum = fma(s_l[row_i + k], s_l[k * 65u + tid], sum);
                 }
                 s_row_tmp[tid] = -sum / s_l[row_i + i];
             }
             workgroupBarrier();
 
             if (valid && tid < i) {
-                s_l[i * n + tid] = s_row_tmp[tid];
+                s_l[i * 65u + tid] = s_row_tmp[tid];
             }
             if (valid && tid == i) {
-                s_l[i * n + i] = 1.0 / s_l[i * n + i];
+                s_l[i * 65u + i] = 1.0 / s_l[i * 65u + i];
             }
             workgroupBarrier();
         }
 
-        // 5. Exact per-stream diag(Q^-1)[j] = sum_{i >= j} (L^-1[i, j])^2, cavity, & moment matching
+        // 5. Exact per-stream diag(Q^-1), cavity, & 1-pass shifted PAM moment matching
+        var diff_mu = 0.0;
         if (valid && tid < n) {
             var sig2 = 0.0;
             for (var i: u32 = tid; i < n; i = i + 1u) {
-                let v = s_l[i * n + tid];
+                let v = s_l[i * 65u + tid];
                 sig2 = fma(v, v, sig2);
             }
             let lam_old = s_ep_lam[tid];
             let gam_old = s_ep_gam[tid];
-            // Clamp posterior variance so cavity precision stays strictly positive
             let inv_sig2 = 1.0 / max(sig2, 1e-7);
             let tau_cav = max(inv_sig2 - lam_old, 1e-5);
             let t_cav = (s_mu[tid] * inv_sig2 - gam_old) / tau_cav;
 
-            // Always save latest well-calibrated cavity for final soft-LLR output
             s_tcav[tid] = t_cav;
             s_taucav[tid] = tau_cav;
+            diff_mu = abs(s_mu[tid] - s_mu_prev[tid]);
+            s_mu_prev[tid] = s_mu[tid];
 
-            // Exact discrete PAM moment matching in pure registers (zero local arrays)
             var max_lp = -1e30;
+            var best_a = 0u;
+            let half_t = -0.5 * tau_cav;
             for (var a: u32 = 0u; a < pam; a = a + 1u) {
                 let diff = t_cav - pam_sym(cid, a);
-                max_lp = max(max_lp, -0.5 * tau_cav * diff * diff);
+                let val = half_t * diff * diff;
+                if (val > max_lp) {
+                    max_lp = val;
+                    best_a = a;
+                }
             }
+            let sym_best = pam_sym(cid, best_a);
             var w_sum = 0.0;
-            var mean_num = 0.0;
+            var u1_sum = 0.0;
+            var u2_sum = 0.0;
             for (var a: u32 = 0u; a < pam; a = a + 1u) {
                 let sym_a = pam_sym(cid, a);
                 let diff = t_cav - sym_a;
-                let wa = exp(-0.5 * tau_cav * diff * diff - max_lp);
+                let wa = exp(fma(half_t, diff * diff, -max_lp));
+                let u = sym_a - sym_best;
                 w_sum = w_sum + wa;
-                mean_num = fma(wa, sym_a, mean_num);
+                u1_sum = fma(wa, u, u1_sum);
+                u2_sum = fma(wa, u * u, u2_sum);
             }
             let inv_w = 1.0 / max(w_sum, 1e-30);
-            let mu_p = mean_num * inv_w;
-            var var_p = 0.0;
-            for (var a: u32 = 0u; a < pam; a = a + 1u) {
-                let sym_a = pam_sym(cid, a);
-                let diff = t_cav - sym_a;
-                let wa = exp(-0.5 * tau_cav * diff * diff - max_lp);
-                let d = sym_a - mu_p;
-                var_p = fma(wa * inv_w, d * d, var_p);
-            }
-            // Scale-invariant variance floor (0.035 * d_min^2) prevents overconfident cavity LLRs
-            // across QPSK / 16-QAM / 64-QAM / 256-QAM and avoids f32 cancellation in (1/sig2 - lam_old)
+            let d_mean = u1_sum * inv_w;
+            let mu_p = sym_best + d_mean;
+            let var_p = max(u2_sum * inv_w - d_mean * d_mean, 0.0);
+
             let vp_safe = max(var_p, 0.035 * pam_dmin2(cid));
             let lam_new = (1.0 / vp_safe) - tau_cav;
             let gam_new = (mu_p / vp_safe) - t_cav * tau_cav;
 
-            // Negative-precision guard (skip update if lam_new <= 0, per Cespedes 2014)
             if (lam_new > 1e-5) {
                 let lam_clamped = min(lam_new, 2000.0);
                 let scale = lam_clamped / lam_new;
                 s_ep_lam[tid] = fma(beta_new, lam_clamped, beta_old * lam_old);
                 s_ep_gam[tid] = fma(beta_new, gam_new * scale, beta_old * gam_old);
             }
+        }
+        s_max_diff[tid] = diff_mu;
+        workgroupBarrier();
+
+        var stride = 32u;
+        loop {
+            if (stride == 0u) { break; }
+            if (tid < stride) {
+                s_max_diff[tid] = max(s_max_diff[tid], s_max_diff[tid + stride]);
+            }
+            workgroupBarrier();
+            stride = stride >> 1u;
+        }
+        if (tid == 0u && it >= 3u && s_max_diff[0] < 1.5e-3) {
+            s_done = 1u;
         }
         workgroupBarrier();
     }

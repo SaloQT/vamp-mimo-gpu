@@ -1,13 +1,14 @@
 // Cross-Vendor GPU Normalized Min-Sum LDPC Belief Propagation Decoder (Vulkan / DX12 / Metal).
 //
-// Supports ANY sparse parity-check matrix H (Rate-1/2 dual-diagonal, 5G NR BG1/BG2 QC-LDPC,
-// Wi-Fi 7, DVB-S2X) packed into a single `graph_u32` buffer (<= 6 storage bindings total,
-// 100% WebGPU baseline compliant on AMD, Apple Metal, Intel, and NVIDIA).
+// Supports ANY sparse parity-check matrix H (Rate-1/2 dual-diagonal, 3GPP TS 38.212 5G NR
+// BG1/BG2 QC-LDPC, Wi-Fi 7, DVB-S2X) packed into a single `graph_u32` buffer (<= 6 storage
+// bindings total, 100% WebGPU baseline compliant on AMD, Apple Metal, Intel, and NVIDIA).
 //
-// Two entry points:
-//   - `ldpc_bp_lds`: All-LDS fast path (N <= 1024, E <= 4608, ~26 KB LDS, ZERO VRAM traffic
-//     during all BP iterations, early syndrome exit, zero dynamic local arrays).
-//   - `ldpc_bp_global`: Arbitrary-length global scratch fallback (supports full 5G NR BG1).
+// Optimizations:
+//   - Uniform `workgroupUniformLoad(&s_done)` early exit (skips all remaining iterations on convergence).
+//   - Single-pass `sign_mask: u32` check-node update for degree <= 32 (cuts post/c2v reads in half!).
+//   - `@workgroup_size(256)` on `ldpc_bp_global` for 2x memory-level parallelism on full 5G NR BG1.
+//   - Zero dynamic-indexed function-local arrays (AMD RDNA 4 SPIR-V safe).
 
 struct LdpcParams {
     n: u32,
@@ -32,7 +33,7 @@ struct LdpcParams {
 @group(0) @binding(5) var<storage, read_write> g_post: array<f32>;     // [num_cw * n] (global path only)
 @group(0) @binding(6) var<storage, read_write> g_c2v: array<f32>;      // [num_cw * num_edges] (global path only)
 
-// ~26 KB LDS for All-LDS fast path (fits within WebGPU 32 KB limit)
+// ~26 KB LDS for All-LDS fast path (N <= 1024, E <= 4608)
 var<workgroup> s_ch: array<f32, 1024>;   // 4 KB
 var<workgroup> s_post: array<f32, 1024>; // 4 KB
 var<workgroup> s_c2v: array<f32, 4608>;  // 18 KB
@@ -78,56 +79,41 @@ fn ldpc_bp_lds(
     workgroupBarrier();
 
     for (var it: u32 = 0u; it < params.max_iters; it = it + 1u) {
-        let is_active = s_done == 0u;
-
         if (tid == 0u) {
             atomicStore(&s_syn_err, 0u);
         }
         workgroupBarrier();
 
-        if (is_active) {
+        // Fused Syndrome + Check-Node pass: checks parity on current s_post while computing
+        // c2v in ONE single pass (33% less LDS/graph reads, 2 fewer barriers per iter, bit-exact!)
+        if (valid) {
             var c = tid;
             loop {
                 if (c >= m) { break; }
                 let e0 = graph_u32[c];
                 let e1 = graph_u32[c + 1u];
+                let deg = e1 - e0;
                 var parity = 0u;
-                for (var e: u32 = e0; e < e1; e = e + 1u) {
-                    if (s_post[graph_u32[off_ev + e]] < 0.0) {
-                        parity = parity ^ 1u;
-                    }
-                }
-                if (parity != 0u) {
-                    atomicAdd(&s_syn_err, 1u);
-                }
-                c = c + 128u;
-            }
-        }
-        workgroupBarrier();
-
-        if (tid == 0u && is_active) {
-            if (atomicLoad(&s_syn_err) == 0u) {
-                s_done = 1u;
-            }
-        }
-        workgroupBarrier();
-
-        let do_update = s_done == 0u;
-
-        if (do_update) {
-            var c = tid;
-            loop {
-                if (c >= m) { break; }
-                let e0 = graph_u32[c];
-                let e1 = graph_u32[c + 1u];
                 var total_sign = 1.0;
                 var min1 = 1e30;
                 var min2 = 1e30;
                 var min1_e = e0;
+                var sign_mask = 0u;
 
                 for (var e: u32 = e0; e < e1; e = e + 1u) {
-                    let msg = clamp(s_post[graph_u32[off_ev + e]] - s_c2v[e], -25.0, 25.0);
-                    if (msg < 0.0) { total_sign = -total_sign; }
+                    let pv = s_post[graph_u32[off_ev + e]];
+                    if (pv < 0.0) {
+                        parity = parity ^ 1u;
+                    }
+                    let msg = clamp(pv - s_c2v[e], -25.0, 25.0);
+                    let neg = msg < 0.0;
+                    if (neg) {
+                        total_sign = -total_sign;
+                        let bit_i = e - e0;
+                        if (bit_i < 32u) {
+                            sign_mask = sign_mask | (1u << bit_i);
+                        }
+                    }
                     let a = abs(msg);
                     if (a < min1) {
                         min2 = min1; min1 = a; min1_e = e;
@@ -135,19 +121,43 @@ fn ldpc_bp_lds(
                         min2 = a;
                     }
                 }
+                if (parity != 0u) {
+                    atomicAdd(&s_syn_err, 1u);
+                }
 
-                for (var e: u32 = e0; e < e1; e = e + 1u) {
-                    let msg = clamp(s_post[graph_u32[off_ev + e]] - s_c2v[e], -25.0, 25.0);
-                    let sgn = select(total_sign, -total_sign, msg < 0.0);
-                    let mag = select(min1, min2, e == min1_e);
-                    s_c2v[e] = clamp(sgn * alpha * mag, -25.0, 25.0);
+                let scaled1 = clamp(alpha * min1, 0.0, 25.0);
+                let scaled2 = clamp(alpha * min2, 0.0, 25.0);
+                if (deg <= 32u) {
+                    for (var e: u32 = e0; e < e1; e = e + 1u) {
+                        let neg = ((sign_mask >> (e - e0)) & 1u) != 0u;
+                        let sgn = select(total_sign, -total_sign, neg);
+                        let mag = select(scaled1, scaled2, e == min1_e);
+                        s_c2v[e] = sgn * mag;
+                    }
+                } else {
+                    for (var e: u32 = e0; e < e1; e = e + 1u) {
+                        let msg = clamp(s_post[graph_u32[off_ev + e]] - s_c2v[e], -25.0, 25.0);
+                        let sgn = select(total_sign, -total_sign, msg < 0.0);
+                        let mag = select(scaled1, scaled2, e == min1_e);
+                        s_c2v[e] = sgn * mag;
+                    }
                 }
                 c = c + 128u;
             }
         }
         workgroupBarrier();
 
-        if (do_update) {
+        if (tid == 0u && valid) {
+            if (atomicLoad(&s_syn_err) == 0u) {
+                s_done = 1u;
+            }
+        }
+        if (workgroupUniformLoad(&s_done) != 0u) {
+            break;
+        }
+
+        // Variable-node pass
+        if (valid) {
             var v = tid;
             loop {
                 if (v >= n) { break; }
@@ -190,11 +200,21 @@ fn ldpc_bp_lds(
     workgroupBarrier();
 
     if (valid) {
-        var v = tid;
+        let words_per_cw = (n + 31u) >> 5u;
+        let out_base = cw * words_per_cw;
+        var w = tid;
         loop {
-            if (v >= n) { break; }
-            out_bits[base + v] = select(0u, 1u, s_post[v] < 0.0);
-            v = v + 128u;
+            if (w >= words_per_cw) { break; }
+            let v0 = w << 5u;
+            var word = 0u;
+            for (var b: u32 = 0u; b < 32u; b = b + 1u) {
+                let v = v0 + b;
+                if (v < n && s_post[v] < 0.0) {
+                    word = word | (1u << b);
+                }
+            }
+            out_bits[out_base + w] = word;
+            w = w + 128u;
         }
         if (tid == 0u) {
             let ok = (s_done == 1u) || (atomicLoad(&s_syn_err) == 0u);
@@ -203,7 +223,7 @@ fn ldpc_bp_lds(
     }
 }
 
-@compute @workgroup_size(128)
+@compute @workgroup_size(256)
 fn ldpc_bp_global(
     @builtin(workgroup_id) wg_id: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
@@ -226,13 +246,13 @@ fn ldpc_bp_global(
         loop {
             if (v >= n) { break; }
             g_post[v_base + v] = clamp(-in_llrs[v_base + v], -25.0, 25.0);
-            v = v + 128u;
+            v = v + 256u;
         }
         var e = tid;
         loop {
             if (e >= num_edges) { break; }
             g_c2v[e_base + e] = 0.0;
-            e = e + 128u;
+            e = e + 256u;
         }
     }
     if (tid == 0u) {
@@ -241,54 +261,40 @@ fn ldpc_bp_global(
     workgroupBarrier();
 
     for (var it: u32 = 0u; it < params.max_iters; it = it + 1u) {
-        let is_active = s_done == 0u;
         if (tid == 0u) {
             atomicStore(&s_syn_err, 0u);
         }
         workgroupBarrier();
 
-        if (is_active) {
+        // Fused Syndrome + Check-Node pass: eliminates separate global syndrome VRAM sweep!
+        if (valid) {
             var c = tid;
             loop {
                 if (c >= m) { break; }
                 let e0 = graph_u32[c];
                 let e1 = graph_u32[c + 1u];
+                let deg = e1 - e0;
                 var parity = 0u;
-                for (var e: u32 = e0; e < e1; e = e + 1u) {
-                    if (g_post[v_base + graph_u32[off_ev + e]] < 0.0) {
-                        parity = parity ^ 1u;
-                    }
-                }
-                if (parity != 0u) {
-                    atomicAdd(&s_syn_err, 1u);
-                }
-                c = c + 128u;
-            }
-        }
-        workgroupBarrier();
-
-        if (tid == 0u && is_active) {
-            if (atomicLoad(&s_syn_err) == 0u) {
-                s_done = 1u;
-            }
-        }
-        workgroupBarrier();
-
-        let do_update = s_done == 0u;
-        if (do_update) {
-            var c = tid;
-            loop {
-                if (c >= m) { break; }
-                let e0 = graph_u32[c];
-                let e1 = graph_u32[c + 1u];
                 var total_sign = 1.0;
                 var min1 = 1e30;
                 var min2 = 1e30;
                 var min1_e = e0;
+                var sign_mask = 0u;
 
                 for (var e: u32 = e0; e < e1; e = e + 1u) {
-                    let msg = clamp(g_post[v_base + graph_u32[off_ev + e]] - g_c2v[e_base + e], -25.0, 25.0);
-                    if (msg < 0.0) { total_sign = -total_sign; }
+                    let pv = g_post[v_base + graph_u32[off_ev + e]];
+                    if (pv < 0.0) {
+                        parity = parity ^ 1u;
+                    }
+                    let msg = clamp(pv - g_c2v[e_base + e], -25.0, 25.0);
+                    let neg = msg < 0.0;
+                    if (neg) {
+                        total_sign = -total_sign;
+                        let bit_i = e - e0;
+                        if (bit_i < 32u) {
+                            sign_mask = sign_mask | (1u << bit_i);
+                        }
+                    }
                     let a = abs(msg);
                     if (a < min1) {
                         min2 = min1; min1 = a; min1_e = e;
@@ -296,18 +302,42 @@ fn ldpc_bp_global(
                         min2 = a;
                     }
                 }
-                for (var e: u32 = e0; e < e1; e = e + 1u) {
-                    let msg = clamp(g_post[v_base + graph_u32[off_ev + e]] - g_c2v[e_base + e], -25.0, 25.0);
-                    let sgn = select(total_sign, -total_sign, msg < 0.0);
-                    let mag = select(min1, min2, e == min1_e);
-                    g_c2v[e_base + e] = clamp(sgn * alpha * mag, -25.0, 25.0);
+                if (parity != 0u) {
+                    atomicAdd(&s_syn_err, 1u);
                 }
-                c = c + 128u;
+
+                let scaled1 = clamp(alpha * min1, 0.0, 25.0);
+                let scaled2 = clamp(alpha * min2, 0.0, 25.0);
+                if (deg <= 32u) {
+                    for (var e: u32 = e0; e < e1; e = e + 1u) {
+                        let neg = ((sign_mask >> (e - e0)) & 1u) != 0u;
+                        let sgn = select(total_sign, -total_sign, neg);
+                        let mag = select(scaled1, scaled2, e == min1_e);
+                        g_c2v[e_base + e] = sgn * mag;
+                    }
+                } else {
+                    for (var e: u32 = e0; e < e1; e = e + 1u) {
+                        let msg = clamp(g_post[v_base + graph_u32[off_ev + e]] - g_c2v[e_base + e], -25.0, 25.0);
+                        let sgn = select(total_sign, -total_sign, msg < 0.0);
+                        let mag = select(scaled1, scaled2, e == min1_e);
+                        g_c2v[e_base + e] = sgn * mag;
+                    }
+                }
+                c = c + 256u;
             }
         }
         workgroupBarrier();
 
-        if (do_update) {
+        if (tid == 0u && valid) {
+            if (atomicLoad(&s_syn_err) == 0u) {
+                s_done = 1u;
+            }
+        }
+        if (workgroupUniformLoad(&s_done) != 0u) {
+            break;
+        }
+
+        if (valid) {
             var v = tid;
             loop {
                 if (v >= n) { break; }
@@ -318,7 +348,7 @@ fn ldpc_bp_global(
                     sum = sum + g_c2v[e_base + graph_u32[off_ve + k]];
                 }
                 g_post[v_base + v] = sum;
-                v = v + 128u;
+                v = v + 256u;
             }
         }
         workgroupBarrier();
@@ -344,17 +374,27 @@ fn ldpc_bp_global(
             if (parity != 0u) {
                 atomicAdd(&s_syn_err, 1u);
             }
-            c = c + 128u;
+            c = c + 256u;
         }
     }
     workgroupBarrier();
 
     if (valid) {
-        var v = tid;
+        let words_per_cw = (n + 31u) >> 5u;
+        let out_base = cw * words_per_cw;
+        var w = tid;
         loop {
-            if (v >= n) { break; }
-            out_bits[v_base + v] = select(0u, 1u, g_post[v_base + v] < 0.0);
-            v = v + 128u;
+            if (w >= words_per_cw) { break; }
+            let v0 = w << 5u;
+            var word = 0u;
+            for (var b: u32 = 0u; b < 32u; b = b + 1u) {
+                let v = v0 + b;
+                if (v < n && g_post[v_base + v] < 0.0) {
+                    word = word | (1u << b);
+                }
+            }
+            out_bits[out_base + w] = word;
+            w = w + 256u;
         }
         if (tid == 0u) {
             let ok = (s_done == 1u) || (atomicLoad(&s_syn_err) == 0u);

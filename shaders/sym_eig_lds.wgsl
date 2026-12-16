@@ -235,7 +235,9 @@ fn jacobi_eigen_lds(
         if (tid == 0u && s_max_off[0] < 1e-5) {
             s_done = 1u;
         }
-        workgroupBarrier();
+        if (workgroupUniformLoad(&s_done) != 0u) {
+            break;
+        }
     }
 
     // 3. Single coalesced write of eigenvalues and V (transposed from s_vt) to VRAM
