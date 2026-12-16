@@ -153,6 +153,93 @@ struct DeinterleaveParams {
     _pad1: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct HarqDematchParams {
+    num_cbs: u32,
+    first_r_e2: u32,
+    e1: u32,
+    e2: u32,
+    q_m: u32,
+    eff_len: u32,
+    u_k0: u32,
+    clear_harq: u32,
+    harq_stride_u32: u32,
+    n_tx_ldpc_u32: u32,
+    harq_cb_base: u32,
+    total_words_per_cb: u32,
+    sign_scale: f32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct CrcParams {
+    num_cbs: u32,
+    k_prime: u32,
+    words_per_cb: u32,
+    crc_type: u32,
+    oai_words_per_cb: u32,
+    zero_failed_cb: u32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
+/// Configuration for a fused GPU 3GPP TS 38.212 HARQ slot decode
+/// (`Bit De-Interleave -> Circular-Buffer RV0-RV3 HARQ Combine -> JIT QC-LDPC -> GPU CRC-24A/B/16`).
+#[derive(Debug, Clone)]
+pub struct NrHarqSlotConfig {
+    pub bg: crate::nr_ldpc::NrBaseGraph,
+    pub z: usize,
+    /// Information + CRC bits per code block (`K' = K - F`).
+    pub k_prime: usize,
+    /// Number of code blocks `C` in this transport block.
+    pub num_cbs: usize,
+    /// First code-block index using `e2` instead of `e1` (`C` if all CBs have length `e1`).
+    pub first_r_e2: usize,
+    /// Rate-matched coded length `E` for CBs `0 .. first_r_e2`.
+    pub e1: usize,
+    /// Rate-matched coded length `E2` for CBs `first_r_e2 .. num_cbs`.
+    pub e2: usize,
+    /// Modulation order `Q_m` (`1, 2, 4, 6, 8`).
+    pub q_m: usize,
+    /// Redundancy version `rv_idx` (`0, 1, 2, 3`).
+    pub rv_idx: u8,
+    /// Limited Buffer Rate Matching transport block size in bits (`0` disables LBRM).
+    pub tbs_lbrm: usize,
+    /// Persistent VRAM HARQ process ID (each PID keeps its own circular buffer across rounds).
+    pub harq_pid: usize,
+    /// Clear the persistent HARQ buffer before combining (`true` for round 0 / new TB).
+    pub clear_harq: bool,
+    /// Scale and sign multiplier converting input `i16` LLRs to Sionna `i8` (`-1.0` for OAI positive=0, `+1.0` for Sionna positive=1).
+    pub sign_scale: f32,
+    /// Float LLR scale passed to the JIT LDPC kernel per 1 unit of quantized `i8`.
+    pub llr_scale: f32,
+    pub max_iters: u32,
+    pub norm_factor: f32,
+    pub crc_kind: crate::nr_harq::NrCrcKind,
+    /// If `true`, populate `oai_bytes` with MSB-first OAI-packed bytes (`K >> 3` per CB).
+    pub oai_msb_bytes: bool,
+    /// If `true`, zero `oai_bytes` of any CB failing CRC (matches OAI convention).
+    pub zero_failed_cb: bool,
+}
+
+/// Output from `GpuMimoEngine::decode_nr_ldpc_harq_slot`.
+#[derive(Debug, Clone)]
+pub struct GpuHarqSlotOutput {
+    /// Decoded LSB-first packed `u32` info bits (`[num_cbs * words_per_cb]`, populated when `!oai_msb_bytes`).
+    pub packed_bits_lsb32: Vec<u32>,
+    /// Decoded OAI MSB-first packed bytes (`[num_cbs * oai_bytes_per_cb]`, populated when `oai_msb_bytes`).
+    pub oai_bytes: Vec<u8>,
+    /// Per-CB pass flags (GPU CRC-24A/B/16 pass if enabled, else LDPC syndrome convergence).
+    pub crc_pass: Vec<bool>,
+    pub words_per_cb: usize,
+    pub oai_bytes_per_cb: usize,
+    pub compute_time: Duration,
+}
+
 /// Metadata about the active GPU device.
 #[derive(Debug, Clone)]
 pub struct GpuInfo {
@@ -471,6 +558,21 @@ struct EpJitCache {
     n64: Option<wgpu::ComputePipeline>,
 }
 
+#[derive(Default)]
+struct HarqBufferCache {
+    harq_pool: std::collections::HashMap<usize, (wgpu::Buffer, usize)>,
+    dematch_params_buf: Option<wgpu::Buffer>,
+    crc_params_buf: Option<wgpu::Buffer>,
+    in_f_buf: Option<wgpu::Buffer>,
+    in_f_byte_cap: usize,
+    crc_pass_buf: Option<wgpu::Buffer>,
+    crc_pass_staging: Option<wgpu::Buffer>,
+    crc_pass_cap: usize,
+    oai_out_buf: Option<wgpu::Buffer>,
+    oai_out_staging: Option<wgpu::Buffer>,
+    oai_out_word_cap: usize,
+}
+
 /// Persistent GPU compute pipelines compiled once at startup.
 pub struct GpuMimoEngine {
     device: wgpu::Device,
@@ -510,12 +612,15 @@ pub struct GpuMimoEngine {
     chest_ls_pipeline: wgpu::ComputePipeline,
     chest_interp_pipeline: wgpu::ComputePipeline,
     deinterleave_pipeline: wgpu::ComputePipeline,
+    nr_harq_dematch_pipeline: wgpu::ComputePipeline,
+    nr_crc_check_pipeline: wgpu::ComputePipeline,
     timestamp_query_set: Option<wgpu::QuerySet>,
     timestamp_resolve_buf: Option<wgpu::Buffer>,
     timestamp_staging_buf: Option<wgpu::Buffer>,
     timestamp_period_ns: f32,
     ldpc_cache: Mutex<LdpcBufferCache>,
     nr_qc_cache: Mutex<NrQcBufferCache>,
+    harq_cache: Mutex<HarqBufferCache>,
 }
 
 impl GpuMimoEngine {
@@ -756,6 +861,18 @@ impl GpuMimoEngine {
             include_str!("../shaders/ofdm_deinterleave.wgsl"),
         )
         .await?;
+        let nr_harq_dematch_shader = compile_wgsl(
+            &device,
+            "nr_harq_dematch.wgsl",
+            include_str!("../shaders/nr_harq_dematch.wgsl"),
+        )
+        .await?;
+        let nr_crc_check_shader = compile_wgsl(
+            &device,
+            "nr_crc_check.wgsl",
+            include_str!("../shaders/nr_crc_check.wgsl"),
+        )
+        .await?;
 
         let mk_pipe = |label: &str, module: &wgpu::ShaderModule, entry: &str| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -841,6 +958,16 @@ impl GpuMimoEngine {
             &deinterleave_shader,
             "deinterleave_ofdm_llrs",
         );
+        let nr_harq_dematch_pipeline = mk_pipe(
+            "nr_harq_dematch_combine",
+            &nr_harq_dematch_shader,
+            "nr_harq_dematch_combine",
+        );
+        let nr_crc_check_pipeline = mk_pipe(
+            "nr_crc_verify_and_pack",
+            &nr_crc_check_shader,
+            "nr_crc_verify_and_pack",
+        );
 
         let info = GpuInfo {
             name: adapter_info.name,
@@ -924,12 +1051,15 @@ impl GpuMimoEngine {
             chest_ls_pipeline,
             chest_interp_pipeline,
             deinterleave_pipeline,
+            nr_harq_dematch_pipeline,
+            nr_crc_check_pipeline,
             timestamp_query_set,
             timestamp_resolve_buf,
             timestamp_staging_buf,
             timestamp_period_ns,
             ldpc_cache: Mutex::new(LdpcBufferCache::default()),
             nr_qc_cache: Mutex::new(NrQcBufferCache::default()),
+            harq_cache: Mutex::new(HarqBufferCache::default()),
         })
     }
 
@@ -5761,6 +5891,767 @@ impl GpuMimoEngine {
             mimo_time,
             ldpc_time,
             readback_time,
+        })
+    }
+
+    /// Fused 1-submit GPU 3GPP TS 38.212 HARQ slot decode:
+    /// `Bit De-Interleave (Qm) -> Circular-Buffer RV0-RV3 HARQ Combine (persistent VRAM per PID)
+    ///  -> JIT Layered QC-LDPC -> Inline GPU CRC-24A/B/16 & optional OAI MSB-first packing`.
+    pub fn decode_nr_ldpc_harq_slot(
+        &self,
+        in_f_i16: &[i16],
+        cfg: &NrHarqSlotConfig,
+    ) -> Result<GpuHarqSlotOutput> {
+        let c_cbs = cfg.num_cbs;
+        anyhow::ensure!(c_cbs > 0, "num_cbs must be > 0");
+        anyhow::ensure!(
+            cfg.first_r_e2 <= c_cbs,
+            "first_r_e2 ({}) exceeds num_cbs ({})",
+            cfg.first_r_e2,
+            c_cbs
+        );
+        let q_m = cfg.q_m.max(1);
+        let expected_e = cfg.first_r_e2 * cfg.e1 + (c_cbs - cfg.first_r_e2) * cfg.e2;
+        anyhow::ensure!(
+            in_f_i16.len() == expected_e,
+            "in_f_i16 length {} does not match expected TB LLR count {}",
+            in_f_i16.len(),
+            expected_e
+        );
+        anyhow::ensure!(
+            (cfg.first_r_e2 == 0 || cfg.e1.is_multiple_of(q_m))
+                && (cfg.first_r_e2 == c_cbs || cfg.e2.is_multiple_of(q_m)),
+            "E1/E2 must be multiples of modulation order Q_m={q_m}"
+        );
+
+        let geo = crate::nr_harq::NrHarqGeometry::try_new(
+            cfg.bg,
+            cfg.z,
+            cfg.k_prime,
+            c_cbs,
+            cfg.rv_idx,
+            cfg.tbs_lbrm,
+        )
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Invalid 3GPP TS 38.212 HARQ geometry (bg={:?}, z={}, k_prime={}, C={}, rv={}, lbrm={})",
+                cfg.bg,
+                cfg.z,
+                cfg.k_prime,
+                c_cbs,
+                cfg.rv_idx,
+                cfg.tbs_lbrm
+            )
+        })?;
+
+        let max_e = if cfg.first_r_e2 == 0 {
+            cfg.e2
+        } else if cfg.first_r_e2 == c_cbs {
+            cfg.e1
+        } else {
+            cfg.e1.max(cfg.e2)
+        };
+        let active_raw = if cfg.clear_harq && (cfg.rv_idx & 3) == 0 {
+            max_e.min(geo.eff_len).max(cfg.k_prime)
+        } else {
+            geo.eff_len
+        };
+        let max_possible_ntx = geo.n_mother - geo.f_len;
+        let n_tx_ldpc = active_raw.next_multiple_of(4).min(max_possible_ntx);
+        anyhow::ensure!(
+            n_tx_ldpc.is_multiple_of(4) && n_tx_ldpc >= cfg.k_prime,
+            "HARQ n_tx_ldpc={n_tx_ldpc} must be a multiple of 4 and >= k_prime={}",
+            cfg.k_prime
+        );
+
+        let proto =
+            crate::nr_ldpc::NrQcProto::try_new_with_z(cfg.bg, cfg.z, cfg.k_prime, n_tx_ldpc)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Failed to construct NrQcProto(bg={:?}, z={}, k_prime={}, n_tx={})",
+                        cfg.bg,
+                        cfg.z,
+                        cfg.k_prime,
+                        n_tx_ldpc
+                    )
+                })?;
+
+        let harq_stride_u32 = geo.eff_len.div_ceil(2);
+        let harq_bytes = c_cbs * harq_stride_u32 * 4;
+        let n_tx_ldpc_u32 = n_tx_ldpc / 4;
+        let total_words_per_cb = geo.eff_len.div_ceil(4).max(n_tx_ldpc_u32);
+        let ldpc_llr_bytes = c_cbs * n_tx_ldpc;
+        let words_per_cb = cfg.k_prime.div_ceil(32);
+        let total_bit_words = c_cbs * words_per_cb;
+        let oai_bytes_per_cb = if cfg.oai_msb_bytes { geo.k_full / 8 } else { 0 };
+        let oai_words_per_cb = if cfg.oai_msb_bytes {
+            oai_bytes_per_cb.div_ceil(4)
+        } else {
+            0
+        };
+        let oai_total_words = (c_cbs * oai_words_per_cb).max(1);
+
+        let t0 = Instant::now();
+        let mut cache = self.nr_qc_cache.lock().unwrap();
+        let mut hcache = self.harq_cache.lock().unwrap();
+
+        // Ensure persistent VRAM HARQ buffer for harq_pid
+        let need_new_harq = match hcache.harq_pool.get(&cfg.harq_pid) {
+            Some((_, cap)) => *cap < harq_bytes,
+            None => true,
+        };
+        if need_new_harq {
+            let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nr_harq_pid_buf"),
+                size: harq_bytes.max(4) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            hcache.harq_pool.insert(cfg.harq_pid, (buf, harq_bytes));
+        }
+
+        // Ensure input f buffer (packed i16 -> 4-byte aligned)
+        let in_f_bytes = (in_f_i16.len() * 2).next_multiple_of(4).max(4);
+        if hcache.in_f_byte_cap < in_f_bytes {
+            hcache.in_f_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nr_harq_in_f_buf"),
+                size: in_f_bytes as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            hcache.in_f_byte_cap = in_f_bytes;
+        }
+        if hcache.dematch_params_buf.is_none() {
+            hcache.dematch_params_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nr_harq_dematch_params"),
+                size: std::mem::size_of::<HarqDematchParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        if hcache.crc_params_buf.is_none() {
+            hcache.crc_params_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nr_crc_params"),
+                size: std::mem::size_of::<CrcParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        if hcache.crc_pass_cap < c_cbs {
+            hcache.crc_pass_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nr_crc_pass_buf"),
+                size: (c_cbs * 4) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }));
+            hcache.crc_pass_staging = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nr_crc_pass_staging"),
+                size: (c_cbs * 4) as u64,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            hcache.crc_pass_cap = c_cbs;
+        }
+        if hcache.oai_out_word_cap < oai_total_words {
+            hcache.oai_out_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nr_oai_out_buf"),
+                size: (oai_total_words * 4) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }));
+            hcache.oai_out_staging = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nr_oai_out_staging"),
+                size: (oai_total_words * 4) as u64,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            hcache.oai_out_word_cap = oai_total_words;
+        }
+
+        // Ensure shared NR QC-LDPC cache buffers
+        if cache.params_buf.is_none() {
+            cache.params_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nr_qc_params_cached"),
+                size: std::mem::size_of::<NrQcParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        if cache.llr_byte_cap < ldpc_llr_bytes {
+            cache.llr_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nr_qc_in_llrs_cached"),
+                size: ldpc_llr_bytes.max(4) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            cache.llr_upload_staging = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nr_qc_in_llrs_upload_staging"),
+                size: ldpc_llr_bytes.max(4) as u64,
+                usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }));
+            cache.llr_byte_cap = ldpc_llr_bytes;
+            cache.bg_key = None;
+            cache.jit_bg_key = None;
+        }
+        if cache.bits_cap < total_bit_words {
+            cache.out_bits_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nr_qc_out_bits_cached"),
+                size: (total_bit_words * 4) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }));
+            cache.bits_staging = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nr_qc_bits_staging_cached"),
+                size: (total_bit_words * 4) as u64,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            cache.bits_cap = total_bit_words;
+            cache.bg_key = None;
+            cache.jit_bg_key = None;
+        }
+        if cache.conv_cap < c_cbs {
+            cache.out_conv_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nr_qc_out_conv_cached"),
+                size: (c_cbs * 4) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }));
+            cache.conv_staging = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nr_qc_conv_staging_cached"),
+                size: (c_cbs * 4) as u64,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            cache.conv_cap = c_cbs;
+            cache.bg_key = None;
+            cache.jit_bg_key = None;
+        }
+
+        // Select / JIT-compile the 5G NR QC-LDPC pipeline (reusing nr_qc_cache!)
+        let core_elems = proto.n_core * proto.z;
+        let wg_needed = (proto.z.next_multiple_of(32) as u32).max(32);
+        let use_jit = self.info.has_shader_f16
+            && wg_needed <= self.info.max_workgroup_size_x
+            && proto.z <= 384;
+        let ldpc_workgroups: u32;
+        if use_jit {
+            let max_lds_bytes = (self.info.max_workgroup_storage_kb as usize) * 1024;
+            let can_par2_v2 = proto.z.is_multiple_of(2)
+                && proto.z >= 384
+                && (18..=32).contains(&proto.m_b_used)
+                && ((proto.z / 2).next_multiple_of(32) as u32 * 2)
+                    <= self.info.max_workgroup_size_x;
+            let can_par2 = (wg_needed * 2) <= self.info.max_workgroup_size_x
+                && (proto.m_b_used >= 12
+                    || (proto.bg == crate::nr_ldpc::NrBaseGraph::Bg1 && proto.m_b_used >= 4));
+            let jit_mode = if c_cbs <= 64 {
+                if can_par2_v2 {
+                    NrQcJitMode::Pk1Par2Vec2
+                } else if can_par2 {
+                    NrQcJitMode::Pk1Par2
+                } else {
+                    NrQcJitMode::Pk1
+                }
+            } else {
+                NrQcJitMode::Pk2
+            };
+            let jit_key = NrQcJitKey {
+                bg: proto.bg,
+                k: proto.k,
+                n_tx: proto.n_tx,
+                z: proto.z,
+                mode: jit_mode,
+                is_i8: true,
+                use_subgroups: self.info.has_subgroups,
+            };
+            if let std::collections::hash_map::Entry::Vacant(e) = cache.jit_pipelines.entry(jit_key)
+            {
+                let prog = generate_nr_qc_wgsl(
+                    &proto,
+                    jit_mode,
+                    true,
+                    self.info.has_subgroups,
+                    max_lds_bytes,
+                );
+                let label = format!(
+                    "nr_qc_harq_jit_{:?}_z{}_k{}_n{}_{:?}",
+                    proto.bg, proto.z, proto.k, proto.n_tx, jit_mode
+                );
+                let module = pollster::block_on(compile_wgsl(&self.device, &label, &prog.wgsl))?;
+                let pipe = self
+                    .device
+                    .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        label: Some(&label),
+                        layout: None,
+                        module: &module,
+                        entry_point: Some(prog.entry_point),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        cache: None,
+                    });
+                e.insert((pipe, prog));
+            }
+            let (cw_per_wg, n_spill_cols) = {
+                let (_, prog) = cache.jit_pipelines.get(&jit_key).expect("jit prog");
+                (prog.cw_per_wg as usize, prog.n_spill_cols)
+            };
+            ldpc_workgroups = c_cbs.div_ceil(cw_per_wg) as u32;
+            let elem_bytes = if cw_per_wg == 2 { 4usize } else { 2usize };
+            let spill_bytes = if n_spill_cols > 0 {
+                (ldpc_workgroups as usize) * n_spill_cols * proto.z * elem_bytes
+            } else {
+                0
+            };
+            if spill_bytes > cache.spill_byte_cap {
+                cache.spill_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("nr_qc_jit_spill_cached"),
+                    size: spill_bytes as u64,
+                    usage: wgpu::BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                }));
+                cache.spill_byte_cap = spill_bytes;
+                cache.jit_bg_key = None;
+            }
+            let wanted_jbg = (
+                jit_key,
+                cache.llr_byte_cap,
+                cache.bits_cap,
+                cache.conv_cap,
+                if n_spill_cols > 0 {
+                    cache.spill_byte_cap
+                } else {
+                    0
+                },
+            );
+            if cache.jit_bg_key != Some(wanted_jbg) {
+                let (pipe, _) = cache.jit_pipelines.get(&jit_key).expect("jit pipe");
+                let mut entries = vec![
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: cache.params_buf.as_ref().unwrap().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: cache.llr_buf.as_ref().unwrap().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: cache.out_bits_buf.as_ref().unwrap().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: cache.out_conv_buf.as_ref().unwrap().as_entire_binding(),
+                    },
+                ];
+                if n_spill_cols > 0 {
+                    entries.push(wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: cache.spill_buf.as_ref().unwrap().as_entire_binding(),
+                    });
+                }
+                cache.jit_bind_group =
+                    Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("nr_qc_jit_bg_cached"),
+                        layout: &pipe.get_bind_group_layout(0),
+                        entries: &entries,
+                    }));
+                cache.jit_bg_key = Some(wanted_jbg);
+            }
+        } else {
+            let c2v_u32_per_cw = (4 + proto.m_b_used) * proto.z;
+            let pipe_kind = if self.ldpc_qc_f16_z384_pipeline.is_some() {
+                if core_elems <= 832 && proto.z <= 32 {
+                    NrQcPipeKind::Pk2Z32
+                } else if core_elems <= 2496 && proto.z <= 96 {
+                    NrQcPipeKind::Pk2Z96
+                } else if core_elems <= 4992 {
+                    NrQcPipeKind::Pk2Z192
+                } else if core_elems <= 6656 {
+                    NrQcPipeKind::Pk2Z256
+                } else {
+                    NrQcPipeKind::F16Z384
+                }
+            } else if core_elems <= 832 && proto.z <= 32 {
+                NrQcPipeKind::Z32
+            } else if core_elems <= 3328 {
+                NrQcPipeKind::Z128
+            } else {
+                NrQcPipeKind::Z256
+            };
+            let is_single_cw = matches!(pipe_kind, NrQcPipeKind::F16Z384);
+            let is_pk2 = matches!(
+                pipe_kind,
+                NrQcPipeKind::Pk2Z32
+                    | NrQcPipeKind::Pk2Z96
+                    | NrQcPipeKind::Pk2Z192
+                    | NrQcPipeKind::Pk2Z256
+            );
+            ldpc_workgroups = if is_single_cw {
+                c_cbs as u32
+            } else {
+                c_cbs.div_ceil(2) as u32
+            };
+            let c2v_bytes = if is_single_cw {
+                c_cbs * c2v_u32_per_cw * 4
+            } else if is_pk2 {
+                c_cbs.div_ceil(2) * c2v_u32_per_cw * 8
+            } else {
+                c_cbs.div_ceil(2) * proto.m_b_used * proto.z * 16
+            };
+            let p_key = proto.cache_key();
+            if cache.proto_key != Some(p_key) {
+                cache.proto_buf = Some(self.device.create_buffer_init(
+                    &wgpu::util::BufferInitDescriptor {
+                        label: Some("nr_qc_proto_cached"),
+                        contents: bytemuck::cast_slice(&proto.proto_u32),
+                        usage: wgpu::BufferUsages::STORAGE,
+                    },
+                ));
+                cache.proto_key = Some(p_key);
+                cache.bg_key = None;
+            }
+            if cache.c2v_byte_cap < c2v_bytes {
+                cache.g_c2v_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("nr_qc_g_c2v_cached"),
+                    size: c2v_bytes.max(4) as u64,
+                    usage: wgpu::BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                }));
+                cache.c2v_byte_cap = c2v_bytes;
+                cache.bg_key = None;
+            }
+            let wanted_bg = (
+                pipe_kind,
+                p_key,
+                cache.llr_byte_cap,
+                cache.bits_cap,
+                cache.conv_cap,
+                cache.c2v_byte_cap,
+            );
+            if cache.bg_key != Some(wanted_bg) {
+                let p = match pipe_kind {
+                    NrQcPipeKind::Z32 => &self.ldpc_qc_z32_pipeline,
+                    NrQcPipeKind::Z128 => &self.ldpc_qc_z128_pipeline,
+                    NrQcPipeKind::Z256 => &self.ldpc_qc_z256_pipeline,
+                    NrQcPipeKind::Pk2Z32 => self.ldpc_qc_pk2_z32_pipeline.as_ref().unwrap(),
+                    NrQcPipeKind::Pk2Z96 => self.ldpc_qc_pk2_z96_pipeline.as_ref().unwrap(),
+                    NrQcPipeKind::Pk2Z192 => self.ldpc_qc_pk2_z192_pipeline.as_ref().unwrap(),
+                    NrQcPipeKind::Pk2Z256 => self.ldpc_qc_pk2_z256_pipeline.as_ref().unwrap(),
+                    NrQcPipeKind::F16Z384 => self.ldpc_qc_f16_z384_pipeline.as_ref().unwrap(),
+                };
+                cache.bind_group =
+                    Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("nr_qc_bg_cached"),
+                        layout: &p.get_bind_group_layout(0),
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: cache.params_buf.as_ref().unwrap().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: cache.proto_buf.as_ref().unwrap().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: cache.llr_buf.as_ref().unwrap().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: cache.out_bits_buf.as_ref().unwrap().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: cache.out_conv_buf.as_ref().unwrap().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 5,
+                                resource: cache.g_c2v_buf.as_ref().unwrap().as_entire_binding(),
+                            },
+                        ],
+                    }));
+                cache.bg_key = Some(wanted_bg);
+            }
+        }
+
+        // Upload input i16 LLRs (padded to 4-byte multiple) and uniform parameters
+        let in_f_buf = hcache.in_f_buf.as_ref().unwrap();
+        let raw_f_bytes: &[u8] = bytemuck::cast_slice(in_f_i16);
+        let aligned_main = (raw_f_bytes.len() / 4) * 4;
+        if aligned_main > 0 {
+            self.queue
+                .write_buffer(in_f_buf, 0, &raw_f_bytes[..aligned_main]);
+        }
+        if aligned_main < raw_f_bytes.len() {
+            let mut tail = [0u8; 4];
+            let rem = raw_f_bytes.len() - aligned_main;
+            tail[..rem].copy_from_slice(&raw_f_bytes[aligned_main..]);
+            self.queue
+                .write_buffer(in_f_buf, aligned_main as u64, &tail);
+        }
+
+        let dematch_params = HarqDematchParams {
+            num_cbs: c_cbs as u32,
+            first_r_e2: cfg.first_r_e2 as u32,
+            e1: cfg.e1 as u32,
+            e2: cfg.e2 as u32,
+            q_m: q_m as u32,
+            eff_len: geo.eff_len as u32,
+            u_k0: geo.u_k0 as u32,
+            clear_harq: u32::from(cfg.clear_harq),
+            harq_stride_u32: harq_stride_u32 as u32,
+            n_tx_ldpc_u32: n_tx_ldpc_u32 as u32,
+            harq_cb_base: 0,
+            total_words_per_cb: total_words_per_cb as u32,
+            sign_scale: cfg.sign_scale,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        self.queue.write_buffer(
+            hcache.dematch_params_buf.as_ref().unwrap(),
+            0,
+            bytemuck::bytes_of(&dematch_params),
+        );
+
+        let qc_params = NrQcParams {
+            z: proto.z as u32,
+            k: proto.k as u32,
+            k_ldpc: proto.k_ldpc as u32,
+            n_tx: proto.n_tx as u32,
+            n_core: proto.n_core as u32,
+            m_b: proto.m_b_used as u32,
+            num_codewords: c_cbs as u32,
+            max_iters: cfg.max_iters,
+            norm_factor: cfg.norm_factor,
+            llr_scale: cfg.llr_scale,
+            input_mode: 1, // packed i8
+            words_per_cw: words_per_cb as u32,
+            off_col_ptr: proto.off_col_ptr,
+            off_col_edges: proto.off_col_edges,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        let qc_bytes: [u8; std::mem::size_of::<NrQcParams>()] = bytemuck::cast(qc_params);
+        if cache.last_params != Some(qc_bytes) {
+            self.queue
+                .write_buffer(cache.params_buf.as_ref().unwrap(), 0, &qc_bytes);
+            cache.last_params = Some(qc_bytes);
+        }
+
+        let crc_params = CrcParams {
+            num_cbs: c_cbs as u32,
+            k_prime: cfg.k_prime as u32,
+            words_per_cb: words_per_cb as u32,
+            crc_type: cfg.crc_kind as u32,
+            oai_words_per_cb: oai_words_per_cb as u32,
+            zero_failed_cb: u32::from(cfg.zero_failed_cb),
+            _pad0: 0,
+            _pad1: 0,
+        };
+        self.queue.write_buffer(
+            hcache.crc_params_buf.as_ref().unwrap(),
+            0,
+            bytemuck::bytes_of(&crc_params),
+        );
+
+        let harq_buf = &hcache.harq_pool.get(&cfg.harq_pid).unwrap().0;
+        let dematch_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("nr_harq_dematch_bg"),
+            layout: &self.nr_harq_dematch_pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: hcache
+                        .dematch_params_buf
+                        .as_ref()
+                        .unwrap()
+                        .as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: in_f_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: harq_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: cache.llr_buf.as_ref().unwrap().as_entire_binding(),
+                },
+            ],
+        });
+        let crc_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("nr_crc_bg"),
+            layout: &self.nr_crc_check_pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: hcache.crc_params_buf.as_ref().unwrap().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: cache.out_bits_buf.as_ref().unwrap().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: cache.out_conv_buf.as_ref().unwrap().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: hcache.crc_pass_buf.as_ref().unwrap().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: hcache.oai_out_buf.as_ref().unwrap().as_entire_binding(),
+                },
+            ],
+        });
+
+        let ldpc_pipe: &wgpu::ComputePipeline = if use_jit {
+            let (jk, _, _, _, _) = cache.jit_bg_key.expect("jit_bg_key");
+            &cache.jit_pipelines.get(&jk).expect("jit pipe").0
+        } else {
+            let (pk, _, _, _, _, _) = cache.bg_key.expect("bg_key");
+            match pk {
+                NrQcPipeKind::Z32 => &self.ldpc_qc_z32_pipeline,
+                NrQcPipeKind::Z128 => &self.ldpc_qc_z128_pipeline,
+                NrQcPipeKind::Z256 => &self.ldpc_qc_z256_pipeline,
+                NrQcPipeKind::Pk2Z32 => self.ldpc_qc_pk2_z32_pipeline.as_ref().unwrap(),
+                NrQcPipeKind::Pk2Z96 => self.ldpc_qc_pk2_z96_pipeline.as_ref().unwrap(),
+                NrQcPipeKind::Pk2Z192 => self.ldpc_qc_pk2_z192_pipeline.as_ref().unwrap(),
+                NrQcPipeKind::Pk2Z256 => self.ldpc_qc_pk2_z256_pipeline.as_ref().unwrap(),
+                NrQcPipeKind::F16Z384 => self.ldpc_qc_f16_z384_pipeline.as_ref().unwrap(),
+            }
+        };
+        let ldpc_bg = if use_jit {
+            cache.jit_bind_group.as_ref().unwrap()
+        } else {
+            cache.bind_group.as_ref().unwrap()
+        };
+
+        // Single CommandEncoder: Dematch+HARQ -> JIT QC-LDPC -> GPU CRC-24A/B/16 -> Copy to Staging!
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("nr-harq-slot"),
+            });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            pass.set_pipeline(&self.nr_harq_dematch_pipeline);
+            pass.set_bind_group(0, &dematch_bg, &[]);
+            pass.dispatch_workgroups((total_words_per_cb as u32).div_ceil(128), c_cbs as u32, 1);
+
+            pass.set_pipeline(ldpc_pipe);
+            pass.set_bind_group(0, ldpc_bg, &[]);
+            pass.dispatch_workgroups(ldpc_workgroups, 1, 1);
+
+            pass.set_pipeline(&self.nr_crc_check_pipeline);
+            pass.set_bind_group(0, &crc_bg, &[]);
+            pass.dispatch_workgroups((c_cbs as u32).div_ceil(64), 1, 1);
+        }
+
+        let pass_bytes = (c_cbs * 4) as u64;
+        let pass_staging = hcache.crc_pass_staging.as_ref().unwrap();
+        enc.copy_buffer_to_buffer(
+            hcache.crc_pass_buf.as_ref().unwrap(),
+            0,
+            pass_staging,
+            0,
+            pass_bytes,
+        );
+        let data_bytes = if cfg.oai_msb_bytes {
+            (c_cbs * oai_words_per_cb * 4) as u64
+        } else {
+            (total_bit_words * 4) as u64
+        };
+        if cfg.oai_msb_bytes {
+            enc.copy_buffer_to_buffer(
+                hcache.oai_out_buf.as_ref().unwrap(),
+                0,
+                hcache.oai_out_staging.as_ref().unwrap(),
+                0,
+                data_bytes,
+            );
+        } else {
+            enc.copy_buffer_to_buffer(
+                cache.out_bits_buf.as_ref().unwrap(),
+                0,
+                cache.bits_staging.as_ref().unwrap(),
+                0,
+                data_bytes,
+            );
+        }
+        self.queue.submit(Some(enc.finish()));
+
+        // Map both readback staging buffers with tight low-latency spin-poll
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let pass_slice = pass_staging.slice(..pass_bytes);
+        {
+            let d = std::sync::Arc::clone(&done);
+            pass_slice.map_async(wgpu::MapMode::Read, move |_| {
+                d.fetch_add(1, std::sync::atomic::Ordering::Release);
+            });
+        }
+        let data_staging = if cfg.oai_msb_bytes {
+            hcache.oai_out_staging.as_ref().unwrap()
+        } else {
+            cache.bits_staging.as_ref().unwrap()
+        };
+        let data_slice = data_staging.slice(..data_bytes);
+        {
+            let d = std::sync::Arc::clone(&done);
+            data_slice.map_async(wgpu::MapMode::Read, move |_| {
+                d.fetch_add(1, std::sync::atomic::Ordering::Release);
+            });
+        }
+        self.poll_until_ready(&done, 2)?;
+
+        let crc_pass: Vec<bool> = {
+            let v = pass_slice
+                .get_mapped_range()
+                .context("Failed to map HARQ CRC pass buffer")?;
+            bytemuck::cast_slice::<u8, u32>(&v)
+                .iter()
+                .map(|&p| p != 0)
+                .collect()
+        };
+        pass_staging.unmap();
+
+        let (packed_bits_lsb32, oai_bytes) = if cfg.oai_msb_bytes {
+            let v = data_slice
+                .get_mapped_range()
+                .context("Failed to map OAI output buffer")?;
+            let raw_u8: &[u8] = &v;
+            let mut out = vec![0u8; c_cbs * oai_bytes_per_cb];
+            for cb in 0..c_cbs {
+                let src_off = cb * oai_words_per_cb * 4;
+                let dst_off = cb * oai_bytes_per_cb;
+                out[dst_off..dst_off + oai_bytes_per_cb]
+                    .copy_from_slice(&raw_u8[src_off..src_off + oai_bytes_per_cb]);
+            }
+            drop(v);
+            data_staging.unmap();
+            (Vec::new(), out)
+        } else {
+            let v = data_slice
+                .get_mapped_range()
+                .context("Failed to map HARQ decoded bits buffer")?;
+            let words = bytemuck::cast_slice::<u8, u32>(&v).to_vec();
+            drop(v);
+            data_staging.unmap();
+            (words, Vec::new())
+        };
+
+        Ok(GpuHarqSlotOutput {
+            packed_bits_lsb32,
+            oai_bytes,
+            crc_pass,
+            words_per_cb,
+            oai_bytes_per_cb,
+            compute_time: t0.elapsed(),
         })
     }
 }

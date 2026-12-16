@@ -30,6 +30,9 @@ Hardware-verified on an **AMD Radeon RX 9070 XT (Vulkan, zero CUDA)** against **
 - **Fused End-to-End 3GPP CDL-C MU-MIMO (`32x16 64-QAM`, 8 UEs, 6,144 LDPC pkts @ `< 5%` BLER):**
   - **`4.39 ms` (`537.4 Mbps` coded / `268.7 Mbps` info, `1.58%` BLER)** for **`GPU LMMSE + Cholesky-EP + LDPC`** (`9.0x` E2E speedup from `39.3 ms` -> matching linear `GPU LMMSE + Slot-MMSE` at `4.37 ms / 540.0 Mbps` while achieving **`3.1x` lower coded BLER** `1.58%` vs `4.92%`!), and **`7.38 ms` (`319.6 Mbps` coded, `3.45%` BLER)** for `GPU LMMSE + Slot-VAMP + LDPC`.
   - **`27.6x` faster than ALL 32 hardware threads** of the Ryzen 9 9950X running native compiled Rust (`7.38 ms` VAMP / **`4.39 ms` EP** vs `203.7 ms`), and **`386.3x` faster than 1-core Rust**.
+- **Fused GPU 3GPP TS 38.212 HARQ (RV0-RV3 + LBRM) + Inline GPU CRC-24A/B/16 + OpenAirInterface (`libldpc_vamp.so`) Plugin (`src/nr_harq.rs`, `shaders/nr_harq_dematch.wgsl`, `shaders/nr_crc_check.wgsl`, `examples/oai_nrLDPC_coding_vamp/`):**
+  - 1-submit GPU slot pipeline: **Bit De-Interleave (`Q_m = 1..8`) -> Circular-Buffer RV0-RV3 + LBRM HARQ Soft Combining (persistent VRAM per `harq_pid`) -> JIT Layered QC-LDPC -> Inline GPU `CRC-24A/B/16` (`reverseBits` + 256-entry LDS LUT) -> OAI MSB-first byte output (`tbp->c`)** (`166.2 us` RV0 / `230.6 us` RV2 full 46-row wall p50 on 8-CB BG1 `Z=192` from Python over Windows WDDM).
+  - Ready-to-build drop-in **OpenAirInterface `nrLDPC_coding` plugin (`libldpc_vamp.so`)** supporting **all BG1 & BG2 lifting sizes (`Z = 2..384`)** via `ldpctest -v _vamp` and `nr_ulsim / nr_dlsim / nr-softmodem --loader.ldpc.shlibversion _vamp` (with zero CUDA dependency).
 - **Platform verification status:** Hardware-verified on **AMD Radeon RX 9070 XT (Vulkan / Windows, `shader_f16=true`, `subgroups=true`, `timestamps=true`, `max_wg_x=1024`, `32 KB` LDS)**. All WGSL shaders stay strictly within portable Vulkan / Apple Metal / DX12 limits (`<= 32 KB` shared memory, `<= 6` storage bindings, automatic fallback when `SHADER_F16` or `SUBGROUP` is absent); Apple M3/M4 Metal & NVIDIA Vulkan test reports from `cargo test && cargo run --release -- ldpc` are very welcome!
 
 ---
@@ -188,7 +191,7 @@ Measured on an **AMD Radeon RX 9070 XT (Vulkan)** with `1,024` independent chann
 3. **Local-ML (`VAMP+ML`, `K=8`) ablation:**
    - Helps uncoded BER/GMI on small `8x8` arrays, **but adds near-zero coded BLER gain over plain Slot-VAMP on `16x16` and `32x32` LDPC links** while cutting throughput `2.3x-8x`.
 4. **Current scope & roadmap:**
-   - **3GPP 5G NR LDPC:** `src/nr_ldpc.rs` and `SionnaGpuLdpcDecoder` implement full official 3GPP TS 38.212 BG1 & BG2 lifting (`Z_c = 2..384`), `2*Z_c` systematic puncturing, zero-filler shortening, and pruned GPU decoding (verified bit-for-bit against Sionna `LDPC5GEncoder`). The fused `vamp-mimo phy` CLI currently uses a synthetic rate-1/2 dual-diagonal code for fixed `N=256/384` slot sweeps; wiring `NrLdpcCode` with GPU punctured-prefix deinterleaving into `vamp-mimo phy` and adding full HARQ RV0-RV3 circular-buffer rate matching are next.
+   - **3GPP 5G NR LDPC, HARQ & CRC:** `src/nr_ldpc.rs`, `src/nr_harq.rs`, `SionnaGpuLdpcDecoder`, `vamp_mimo_decode_nr_ldpc_harq_slot`, and `examples/oai_nrLDPC_coding_vamp/` implement full official 3GPP TS 38.212 BG1 & BG2 lifting (`Z_c = 2..384`), `2*Z_c` systematic puncturing, zero-filler shortening, GPU bit de-interleaving (`Q_m = 1..8`), GPU circular-buffer RV0-RV3 + LBRM + Chase repetition HARQ soft combining (persistent VRAM per `harq_pid`), inline GPU `CRC-24A/24B/16` checking, and OAI MSB-first byte packing (verified bit-for-bit against Sionna `LDPC5GEncoder` and upstream OAI `nrLDPC_coding_interface.h`). The fused `vamp-mimo phy` CLI currently uses a synthetic rate-1/2 dual-diagonal code for fixed `N=256/384` slot sweeps; wiring `NrLdpcCode` directly into `vamp-mimo phy` is next.
    - **Hardware tested:** Verified on **AMD Radeon RX 9070 XT (Vulkan / Windows)**. Written to portable WebGPU/WGSL limits (`<= 27 KB` shared memory, `<= 6` storage bindings, zero dynamic-indexed function-local arrays to avoid an AMD RDNA 4 SPIR-V driver bug); Apple Silicon Metal & NVIDIA Vulkan hardware reports welcome.
    - **Channel mobility & outer loop:** Built-in 3GPP TR 38.901 generator covers CDL-A/C/D (SU/MU-MIMO) per static coherence slot; time-varying Doppler within a slot and iterative turbo-MIMO-LDPC feedback are planned.
 
@@ -203,6 +206,7 @@ Measured on an **AMD Radeon RX 9070 XT (Vulkan)** with `1,024` independent chann
 - `src/ep_jit.rs` & `shaders/ep_fast32_sg.wgsl` (fallbacks: `shaders/ep_fast32.wgsl`, `shaders/ep_gpu.wgsl`): Register-resident Wave32 JIT Cholesky-EP (`N = 16, 32, 64`) using compile-time `subgroupBroadcast` (`v_readlane_b32`), zero-barrier right-looking Cholesky + in-place `X * L = I` + fused `diag(Q^-1)` / `mu = X^T y` (`2.1 KB` private `s_g` on `N=32`, 2-symbol Wave32 packing on `N=16`, `1.8 KB` ping-pong LDS on `N=64` eliminating the 16.6 KB `s_l` matrix and all 128 Fwd/Bwd barriers). `12x-14x` faster than v0.2 and faster than linear `Slot-MMSE` up to `64x32` 256-QAM.
 - `shaders/ofdm_deinterleave.wgsl`: Zero-copy wideband OFDM subcarrier frequency deinterleaver on GPU.
 - `src/nr_ldpc_jit.rs` & `src/nr_ldpc_jit_vec2.rs`: JIT compile-time specialized 3GPP TS 38.212 5G NR BG1 & BG2 Layered QC-LDPC WGSL generators - unrolled protograph constants (zero `proto_u32` reads), VGPR-resident C2V & `l_ext` (zero `g_c2v` VRAM traffic), 1-shift `bitcast<u32>` sign packing in `vec2<f16>` (`Pk2` dual-codeword & `Pk1Par2Vec2` single-codeword adjacent-lifting `(2*t, 2*t+1)` SIMD), split-core `Pk1Par2` (2x parallel degree-19 core rows across subgroup-uniform halves via compact 1-`u32` `s_cr` exchange), chromatic-optimal single-punctured-first `[3,1,2,0]` scheduling (`15` ext layers on BG1 `M_b=24`, `26` on `M_b=46` matching exact graph lower bounds), core-4 Raptor-structure early exit (zero stale `ext_h` rejections, saving 1.0-1.25 iterations across all deep BG1/BG2 codes), `subgroupOr`/`subgroupBallot`, zero-copy `MAPPABLE_PRIMARY_BUFFERS` single-slot C ABI (`1..128 CBs`), and zero-unpack `vamp_mimo_decode_nr_ldpc_i8_packed` (`shaders/ldpc_qc_layered*.wgsl` kept as generic fallbacks when `SHADER_F16` or `WG_SIZE >= Z` is unavailable).
+- `shaders/nr_harq_dematch.wgsl` & `shaders/nr_crc_check.wgsl` (`src/nr_harq.rs`): Lock-free pull-based GPU 3GPP TS 38.212 Sec 5.4.2 bit de-interleaving (`Q_m = 1..8`) + circular-buffer RV0-RV3 / LBRM / Chase HARQ soft combining into persistent VRAM buffers + direct 4x `i8` LDPC packing, followed in the same command encoder by inline GPU `CRC-24A` (`0x1864CFB`), `CRC-24B` (`0x1800063`), and `CRC-16` (`0x11021`) verification (`reverseBits` + 256-entry LDS LUT) and optional OAI MSB-first byte output.
 - `shaders/ldpc_bp_fast640.wgsl` & `shaders/ldpc_bp_gpu.wgsl`: Arbitrary-sparse-graph Normalized Min-Sum LDPC BP (custom PCMs, Wi-Fi 7, DVB-S2X) with fused syndrome+check-node pass, single-pass `sign_mask: u32`, uniform early exit, and 32-bit bit-packed output.
 - `shaders/lanczos_trace.wgsl` & `shaders/cg_vamp_ml_gpu.wgsl`: Matrix-free 14-step Lanczos quadrature trace + Jacobi-PCG VAMP up to `N = 256` (`128x128` complex).
 
@@ -210,14 +214,14 @@ Measured on an **AMD Radeon RX 9070 XT (Vulkan)** with `1,024` independent chann
 
 ## Quick Start
 
-### 1. Build Native Engine & Run All 12 GPU Hardware Verification Tests
+### 1. Build Native Engine & Run All 15 Verification Tests
 
 ```bash
 cargo test
 cargo build --release
 ```
 
-`cargo test` runs **12 real GPU hardware tests** verifying native Layered QC-LDPC (`f32` and `i8` across all pipeline tiers up to max-size `BG1 K=8448, Z=384`, odd batch tail lanes, plus `1 -> 32 -> 65 -> 1 CB` single-slot fastpath buffer growth and `Pk1Par2 <-> Pk2` mode switching), bit-for-bit GPU vs. CPU parity on official 3GPP TS 38.212 5G NR BG1 & BG2 including `2*Z` punctured systematic bit recovery, GPU vs. CPU OFDM DMRS channel estimation (`< 1e-4` error + `> 2 dB` Wiener-LMMSE gain on 3GPP CDL-C), all 3 Jacobi eigensolver paths, Slot-MMSE/Slot-VAMP/Cholesky-EP/CG-VAMP parity, and the fused 3GPP CDL-C MU-MIMO PHY receiver.
+`cargo test` runs **15 automated tests (2 CPU + 13 real GPU hardware tests)** verifying fused 1-submit GPU 3GPP TS 38.212 HARQ (`RV0 -> RV2` incremental redundancy recovery, `RV1/RV3`, LBRM `N_cb < N`, Chase repetition, heterogeneous `E1/E2`, inline GPU `CRC-24A/24B/16` pass + 1-bit corruption rejection, and bit-exact OAI MSB-first byte output), native Layered QC-LDPC (`f32` and `i8` across all pipeline tiers up to max-size `BG1 K=8448, Z=384`, odd batch tail lanes, plus `1 -> 32 -> 65 -> 1 CB` single-slot fastpath buffer growth and `Pk1Par2 <-> Pk2` mode switching), bit-for-bit GPU vs. CPU parity on official 3GPP TS 38.212 5G NR BG1 & BG2 including `2*Z` punctured systematic bit recovery, GPU vs. CPU OFDM DMRS channel estimation (`< 1e-4` error + `> 2 dB` Wiener-LMMSE gain on 3GPP CDL-C), all 3 Jacobi eigensolver paths, Slot-MMSE/Slot-VAMP/Cholesky-EP/CG-VAMP parity, and the fused 3GPP CDL-C MU-MIMO PHY receiver.
 
 ### 2. Install Python Package (`pip install`) & Run Benchmarks
 
@@ -258,7 +262,21 @@ mimo_block = GpuMimoPhySyncBlock(
 )
 ```
 
-### 4. CLI Benchmarks (`vamp-mimo`)
+### 4. OpenAirInterface (`libldpc_vamp.so`) Drop-In GPU Offload Plugin
+
+See [`examples/oai_nrLDPC_coding_vamp/README.md`](examples/oai_nrLDPC_coding_vamp/README.md) for full build instructions against upstream `openairinterface5g` (`develop`):
+
+```bash
+cmake -S examples/oai_nrLDPC_coding_vamp -B build-oai-vamp \
+    -DOAI_ROOT=/path/to/openairinterface5g -DVAMP_MIMO_DIR=$(pwd)
+cmake --build build-oai-vamp -j
+
+# Run OAI ldpctest, nr_ulsim, nr_dlsim, or nr-softmodem on AMD Vulkan / Apple Metal / DX12:
+./ldpctest -v _vamp -l8448 -n300 -S64 -s10
+./nr_ulsim -n100 -s20 -m22 -R273 -r273 -W1 -y1 -z1 -P --loader.ldpc.shlibversion _vamp
+```
+
+### 5. CLI Benchmarks (`vamp-mimo`)
 
 ```bash
 # Detect Vulkan / Metal / DX12 GPU adapter & shader_f16 capability

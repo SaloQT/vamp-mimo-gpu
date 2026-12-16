@@ -571,6 +571,154 @@ pub unsafe extern "C" fn vamp_mimo_decode_nr_ldpc_i8_packed(
     }
 }
 
+/// Fused 1-submit GPU 3GPP TS 38.212 HARQ slot decoder:
+/// `Bit De-Interleave (Q_m) -> Circular-Buffer RV0-RV3 HARQ Soft Combining -> JIT Layered QC-LDPC
+///  -> Inline GPU CRC-24A/B/16 -> LSB32 or OAI MSB-first byte output`.
+///
+/// `flags`: bit 0 = `VAMP_HARQ_OUT_OAI_MSB8`, bit 1 = `VAMP_HARQ_ZERO_FAILED_CB`.
+/// Returns 0 on success, -1 invalid pointer/args, -3 GPU error.
+///
+/// # Safety
+/// `handle` must be a valid pointer from `vamp_mimo_create`, `in_f_i16` must contain
+/// `first_r_e2 * e1 + (num_cbs - first_r_e2) * e2` elements, and `out_bytes_or_u32` must hold
+/// `num_cbs * (K / 8)` bytes (when `OAI_MSB8` is set) or `num_cbs * ceil(k_prime / 32)` `u32`s.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vamp_mimo_decode_nr_ldpc_harq_slot(
+    handle: *const VampMimoHandle,
+    bg_id: u32,
+    z: u32,
+    k_prime: u32,
+    num_cbs: u32,
+    first_r_e2: u32,
+    e1: u32,
+    e2: u32,
+    q_m: u32,
+    rv_index: u32,
+    tbs_lbrm: u32,
+    harq_pid: u32,
+    clear_harq: u32,
+    in_f_i16: *const i16,
+    sign_scale: f32,
+    llr_scale: f32,
+    max_iters: u32,
+    norm_factor: f32,
+    crc_type: u32,
+    flags: u32,
+    out_bytes_or_u32: *mut std::ffi::c_void,
+    out_crc_pass: *mut u8,
+    out_passed_cbs: *mut u32,
+    out_compute_ms: *mut f64,
+) -> i32 {
+    if handle.is_null() || in_f_i16.is_null() || out_bytes_or_u32.is_null() {
+        return -1;
+    }
+    let bg = match bg_id {
+        1 => NrBaseGraph::Bg1,
+        2 => NrBaseGraph::Bg2,
+        _ => return -1,
+    };
+    let Some(crc_kind) = crate::nr_harq::NrCrcKind::from_u32(crc_type) else {
+        return -1;
+    };
+    let c_cbs = num_cbs as usize;
+    let r_e2 = first_r_e2 as usize;
+    if c_cbs == 0
+        || r_e2 > c_cbs
+        || !sign_scale.is_finite()
+        || sign_scale == 0.0
+        || !llr_scale.is_finite()
+        || llr_scale <= 0.0
+    {
+        return -1;
+    }
+    let total_in = r_e2
+        .saturating_mul(e1 as usize)
+        .saturating_add((c_cbs - r_e2).saturating_mul(e2 as usize));
+    if total_in == 0 {
+        return -1;
+    }
+    let oai_msb_bytes = (flags & 1) != 0;
+    let zero_failed_cb = (flags & 2) != 0;
+
+    let cfg = crate::gpu::NrHarqSlotConfig {
+        bg,
+        z: z as usize,
+        k_prime: k_prime as usize,
+        num_cbs: c_cbs,
+        first_r_e2: r_e2,
+        e1: e1 as usize,
+        e2: e2 as usize,
+        q_m: q_m as usize,
+        rv_idx: (rv_index & 3) as u8,
+        tbs_lbrm: tbs_lbrm as usize,
+        harq_pid: harq_pid as usize,
+        clear_harq: clear_harq != 0,
+        sign_scale,
+        llr_scale,
+        max_iters,
+        norm_factor,
+        crc_kind,
+        oai_msb_bytes,
+        zero_failed_cb,
+    };
+
+    // SAFETY: Caller guarantees handle and in_f_i16 length match `(num_cbs, first_r_e2, e1, e2)`.
+    let (h, in_llrs) = unsafe { (&*handle, slice::from_raw_parts(in_f_i16, total_in)) };
+
+    match h.engine.decode_nr_ldpc_harq_slot(in_llrs, &cfg) {
+        Ok(res) => {
+            if oai_msb_bytes {
+                // SAFETY: Caller guarantees `out_bytes_or_u32` holds `num_cbs * (K / 8)` bytes.
+                let dst = unsafe {
+                    slice::from_raw_parts_mut(out_bytes_or_u32 as *mut u8, res.oai_bytes.len())
+                };
+                dst.copy_from_slice(&res.oai_bytes);
+            } else {
+                // SAFETY: Caller guarantees `out_bytes_or_u32` holds `num_cbs * words_per_cb` u32s.
+                let dst = unsafe {
+                    slice::from_raw_parts_mut(
+                        out_bytes_or_u32 as *mut u32,
+                        res.packed_bits_lsb32.len(),
+                    )
+                };
+                dst.copy_from_slice(&res.packed_bits_lsb32);
+            }
+            let mut passed_cnt = 0u32;
+            if !out_crc_pass.is_null() {
+                // SAFETY: Caller guarantees `out_crc_pass` has `num_cbs` bytes.
+                let pass_out = unsafe { slice::from_raw_parts_mut(out_crc_pass, c_cbs) };
+                for (dst, &ok) in pass_out.iter_mut().zip(res.crc_pass.iter()) {
+                    *dst = u8::from(ok);
+                    if ok {
+                        passed_cnt += 1;
+                    }
+                }
+            } else {
+                for &ok in &res.crc_pass {
+                    if ok {
+                        passed_cnt += 1;
+                    }
+                }
+            }
+            if !out_passed_cbs.is_null() {
+                // SAFETY: Non-null caller pointer.
+                unsafe {
+                    *out_passed_cbs = passed_cnt;
+                }
+            }
+            if !out_compute_ms.is_null() {
+                // SAFETY: Non-null caller pointer.
+                unsafe {
+                    *out_compute_ms = res.compute_time.as_secs_f64() * 1e3;
+                }
+            }
+            0
+        }
+        Err(_) => -3,
+    }
+}
+
 /// Run batched GPU OFDM DMRS pilot-aided channel estimation (LS + Wiener/LMMSE or Linear interpolation).
 ///
 /// All complex buffers use interleaved `[re, im]` `f32` layout (binary-compatible with `np.complex64`).

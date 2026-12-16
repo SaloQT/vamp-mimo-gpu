@@ -90,6 +90,24 @@ impl NrQcProto {
         Some(Self::new(k, n_tx, bg))
     }
 
+    /// Construct a 3GPP TS 38.212 QC protograph with an explicit `(bg, z)` pair (e.g. from OAI).
+    pub fn try_new_with_z(bg: NrBaseGraph, z: usize, k: usize, n_tx: usize) -> Option<Self> {
+        let (k_b_info, m_b_max, edges): (usize, usize, &[ProtoEdge]) = match bg {
+            NrBaseGraph::Bg1 => (22, 46, BG1_EDGES),
+            NrBaseGraph::Bg2 => (10, 42, BG2_EDGES),
+            NrBaseGraph::Auto => return Self::try_new(k, n_tx, bg),
+        };
+        let i_ls = LIFTING_SETS.iter().position(|set| set.contains(&z))?;
+        let k_ldpc = k_b_info * z;
+        let punctured_prefix = 2 * z;
+        if k <= punctured_prefix || k > k_ldpc || n_tx < k {
+            return None;
+        }
+        Some(Self::build_with_params(
+            bg, z, i_ls, k_b_info, m_b_max, edges, k, n_tx,
+        ))
+    }
+
     /// Construct a compact 3GPP TS 38.212 QC protograph without building the lifted CSR graph.
     pub fn new(k: usize, n_tx: usize, bg_choice: NrBaseGraph) -> Self {
         assert!(k > 0 && n_tx >= k, "Require 0 < k <= n_tx");
@@ -136,8 +154,20 @@ impl NrQcProto {
             best_z != usize::MAX,
             "Information block length k={k} exceeds max 5G NR codeblock size"
         );
-        let z = best_z;
-        let i_ls = best_ils;
+        Self::build_with_params(bg, best_z, best_ils, k_b_info, m_b_max, edges, k, n_tx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_with_params(
+        bg: NrBaseGraph,
+        z: usize,
+        i_ls: usize,
+        k_b_info: usize,
+        m_b_max: usize,
+        edges: &[ProtoEdge],
+        k: usize,
+        n_tx: usize,
+    ) -> Self {
         let k_ldpc = k_b_info * z;
         let punctured_prefix = 2 * z;
         assert!(

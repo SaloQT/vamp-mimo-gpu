@@ -1368,3 +1368,189 @@ fn gpu_slot_fastpath_handles_batch_growth_mode_switch_and_buffer_resize() {
         }
     }
 }
+
+#[test]
+fn gpu_nr_ldpc_harq_rv0_to_rv3_and_inline_crc24_oai_layout() {
+    use vamp_mimo_gpu::gpu::NrHarqSlotConfig;
+    use vamp_mimo_gpu::nr_harq::{
+        NrCrcKind, NrHarqGeometry, crc_append_bits, crc_check_packed_msb8, nr_rate_match_tx,
+    };
+
+    let engine = GpuMimoEngine::new().expect("init GPU");
+    let mut rng = Rng::new(0x4A12_C24B);
+
+    // 1) Incremental Redundancy (IR-HARQ) recovery: RV0 fails under heavy noise -> RV2 soft-combines
+    //    in persistent VRAM HARQ buffer -> 8/8 CBs pass inline GPU CRC-24B with OAI MSB-first bytes!
+    let k_prime = 4096usize; // K_full = 22 * 192 = 4224, F = 128 filler bits
+    let z = 192usize;
+    let num_cbs = 8usize;
+    let first_r_e2 = 5usize;
+    let e1 = 4800usize; // R_eff ~ 0.85 on RV0 alone (high rate -> fails at low SNR)
+    let e2 = 4812usize; // heterogeneous E2 (both divisible by Q_m = 6)
+    let q_m = 6usize;
+    let mother_code = NrLdpcCode::new(k_prime, 66 * z - (22 * z - k_prime), NrBaseGraph::Bg1);
+    assert_eq!(mother_code.z, z);
+
+    let mut true_payloads = Vec::with_capacity(num_cbs);
+    let mut full_cws = Vec::with_capacity(num_cbs);
+    for _ in 0..num_cbs {
+        let raw: Vec<u8> = (0..k_prime - 24).map(|_| rng.bit()).collect();
+        let with_crc = crc_append_bits(&raw, NrCrcKind::Crc24B);
+        assert_eq!(with_crc.len(), k_prime);
+        let cw = mother_code.encode_full(&with_crc);
+        true_payloads.push(with_crc);
+        full_cws.push(cw);
+    }
+
+    // Generate BPSK-AWGN channel soft LLRs in OAI sign convention (positive = bit 0, negative = bit 1)
+    let make_oai_llrs = |rv_idx: u8, sigma: f64, rng: &mut Rng| -> Vec<i16> {
+        let geo =
+            NrHarqGeometry::try_new(NrBaseGraph::Bg1, z, k_prime, num_cbs, rv_idx, 0).unwrap();
+        let mut out = Vec::with_capacity(first_r_e2 * e1 + (num_cbs - first_r_e2) * e2);
+        let inv_s2 = 2.0 / (sigma * sigma);
+        for (cb, cw) in full_cws.iter().enumerate() {
+            let e_len = if cb < first_r_e2 { e1 } else { e2 };
+            let f_bits = nr_rate_match_tx(cw, geo, q_m, e_len);
+            for &b in &f_bits {
+                // OAI convention: bit 0 -> +1.0, bit 1 -> -1.0 -> positive LLR means bit 0
+                let x = if b == 0 { 1.0 } else { -1.0 };
+                let y = x + sigma * rng.normal();
+                let llr = (inv_s2 * y * 4.0).round().clamp(-127.0, 127.0) as i16;
+                out.push(llr);
+            }
+        }
+        out
+    };
+
+    // Round 0 (RV0, sigma = 0.85 -> R=0.85 cannot decode at ~1.4 dB Es/N0)
+    let rv0_llrs = make_oai_llrs(0, 0.85, &mut rng);
+    let cfg_r0 = NrHarqSlotConfig {
+        bg: NrBaseGraph::Bg1,
+        z,
+        k_prime,
+        num_cbs,
+        first_r_e2,
+        e1,
+        e2,
+        q_m,
+        rv_idx: 0,
+        tbs_lbrm: 0,
+        harq_pid: 7,
+        clear_harq: true,
+        sign_scale: -1.0, // OAI positive=0 -> Sionna positive=1
+        llr_scale: 0.25,
+        max_iters: 12,
+        norm_factor: 0.75,
+        crc_kind: NrCrcKind::Crc24B,
+        oai_msb_bytes: true,
+        zero_failed_cb: true,
+    };
+    let r0 = engine
+        .decode_nr_ldpc_harq_slot(&rv0_llrs, &cfg_r0)
+        .expect("HARQ round 0 decode");
+    let r0_pass = r0.crc_pass.iter().filter(|&&p| p).count();
+    assert!(
+        r0_pass < num_cbs,
+        "RV0 at high rate + heavy noise should fail at least some CBs (got {r0_pass}/{num_cbs})"
+    );
+    // Verify failed CBs are strictly zeroed when zero_failed_cb=true
+    for cb in 0..num_cbs {
+        if !r0.crc_pass[cb] {
+            let slice = &r0.oai_bytes[cb * r0.oai_bytes_per_cb..(cb + 1) * r0.oai_bytes_per_cb];
+            assert!(
+                slice.iter().all(|&b| b == 0),
+                "Failed CB {cb} should be zeroed in OAI output"
+            );
+        }
+    }
+
+    // Round 1 (RV2 incremental redundancy, SAME harq_pid=7, clear_harq=false -> R_eff ~ 0.43!)
+    let rv2_llrs = make_oai_llrs(2, 0.85, &mut rng);
+    let mut cfg_r1 = cfg_r0.clone();
+    cfg_r1.rv_idx = 2;
+    cfg_r1.clear_harq = false;
+    let r1 = engine
+        .decode_nr_ldpc_harq_slot(&rv2_llrs, &cfg_r1)
+        .expect("HARQ round 1 RV2 combine decode");
+    assert!(
+        r1.crc_pass.iter().all(|&p| p),
+        "RV0 + RV2 IR-HARQ combining should recover 8/8 CBs via GPU CRC-24B (got {:?})",
+        r1.crc_pass
+    );
+    for (cb, expected_bits) in true_payloads.iter().enumerate() {
+        let cb_bytes = &r1.oai_bytes[cb * r1.oai_bytes_per_cb..(cb + 1) * r1.oai_bytes_per_cb];
+        assert!(
+            crc_check_packed_msb8(cb_bytes, k_prime, NrCrcKind::Crc24B),
+            "OAI MSB-first bytes failed CPU CRC-24B on CB {cb}"
+        );
+        for (i, &exp) in expected_bits.iter().enumerate() {
+            let got = (cb_bytes[i >> 3] >> (7 - (i & 7))) & 1;
+            assert_eq!(got, exp, "OAI MSB-first bit mismatch at cb={cb}, bit={i}");
+        }
+    }
+
+    // 2) Verify BG2 + LBRM + Chase repetition (E > N_cb) + RV1/RV3 + CRC-24A & CRC-16
+    //    AND verify GPU CRC rejects a codeword whose payload lacks a valid CRC!
+    let k_bg2 = 640usize; // Z=72, K_full=720, F=80
+    let z_bg2 = 72usize;
+    let bg2_mother = NrLdpcCode::new(k_bg2, 50 * z_bg2 - (10 * z_bg2 - k_bg2), NrBaseGraph::Bg2);
+    assert_eq!(bg2_mother.z, z_bg2);
+
+    for (crc_kind, rv_idx, tbs_lbrm, e_chase) in [
+        (NrCrcKind::Crc24A, 1u8, 2200usize, 3600usize),
+        (NrCrcKind::Crc16, 3u8, 0usize, 4000usize),
+    ] {
+        let c_bits = crc_kind.bit_len();
+        let payload: Vec<u8> = (0..k_bg2 - c_bits).map(|_| rng.bit()).collect();
+        let valid_k = crc_append_bits(&payload, crc_kind);
+        let mut bad_k = valid_k.clone();
+        bad_k[17] ^= 1; // valid LDPC codeword, invalid CRC!
+
+        let cw_good = bg2_mother.encode_full(&valid_k);
+        let cw_bad = bg2_mother.encode_full(&bad_k);
+        let geo =
+            NrHarqGeometry::try_new(NrBaseGraph::Bg2, z_bg2, k_bg2, 2, rv_idx, tbs_lbrm).unwrap();
+        let f_good = nr_rate_match_tx(&cw_good, geo, 4, e_chase);
+        let f_bad = nr_rate_match_tx(&cw_bad, geo, 4, e_chase);
+
+        // Sionna convention (+1.0 sign_scale): bit 1 -> +20, bit 0 -> -20
+        let mut in_llrs = Vec::with_capacity(2 * e_chase);
+        for &b in f_good.iter().chain(f_bad.iter()) {
+            in_llrs.push(if b == 1 { 20 } else { -20 });
+        }
+        let cfg_bg2 = NrHarqSlotConfig {
+            bg: NrBaseGraph::Bg2,
+            z: z_bg2,
+            k_prime: k_bg2,
+            num_cbs: 2,
+            first_r_e2: 2,
+            e1: e_chase,
+            e2: e_chase,
+            q_m: 4,
+            rv_idx,
+            tbs_lbrm,
+            harq_pid: 12,
+            clear_harq: true,
+            sign_scale: 1.0,
+            llr_scale: 0.25,
+            max_iters: 12,
+            norm_factor: 0.75,
+            crc_kind,
+            oai_msb_bytes: false,
+            zero_failed_cb: false,
+        };
+        let res = engine
+            .decode_nr_ldpc_harq_slot(&in_llrs, &cfg_bg2)
+            .expect("BG2 HARQ + CRC decode");
+        assert_eq!(
+            res.crc_pass,
+            vec![true, false],
+            "Expected CB 0 to pass and CB 1 (1-bit bad CRC) to fail for {:?}",
+            crc_kind
+        );
+        for (i, &exp) in valid_k.iter().enumerate() {
+            let got = ((res.packed_bits_lsb32[i >> 5] >> (i & 31)) & 1) as u8;
+            assert_eq!(got, exp, "BG2 LSB32 bit mismatch at i={i}");
+        }
+    }
+}

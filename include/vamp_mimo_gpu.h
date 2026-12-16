@@ -41,6 +41,17 @@ typedef struct VampMimoHandle VampMimoHandle;
 #define VAMP_PHY_DET_SLOT_VAMP 1u
 #define VAMP_PHY_DET_EP        2u
 
+/* 3GPP TS 38.212 Sec 5.1 CRC types */
+#define VAMP_CRC_NONE 0u
+#define VAMP_CRC_24A  1u
+#define VAMP_CRC_24B  2u
+#define VAMP_CRC_16   3u
+
+/* Output bit-packing flags for vamp_mimo_decode_nr_ldpc_harq_slot */
+#define VAMP_HARQ_OUT_LSB32       0u /* [num_cbs * ceil(k_prime / 32)] little-endian uint32_t */
+#define VAMP_HARQ_OUT_OAI_MSB8    1u /* [num_cbs * (K / 8)] MSB-first bytes (OAI layout) */
+#define VAMP_HARQ_ZERO_FAILED_CB  2u /* Zero failed CB output bytes (OAI convention) */
+
 VampMimoHandle* vamp_mimo_create(void);
 void vamp_mimo_destroy(VampMimoHandle* handle);
 
@@ -158,6 +169,43 @@ int32_t vamp_mimo_decode_nr_ldpc_i8_packed(
     float norm_factor,
     uint32_t* out_packed_words,
     uint8_t* out_converged,
+    double* out_compute_ms
+);
+
+/*
+ * Fused 1-submit GPU 3GPP TS 38.212 HARQ slot decoder:
+ *   Bit De-Interleave (Q_m) -> Circular-Buffer RV0-RV3 HARQ Soft Combining (persistent VRAM per
+ *   harq_pid) -> JIT Layered QC-LDPC -> Inline GPU CRC-24A/B/16 -> LSB32 or OAI MSB-first bytes.
+ *
+ * in_f_i16: [first_r_e2 * e1 + (num_cbs - first_r_e2) * e2] interleaved int16_t channel LLRs.
+ * sign_scale: -1.0f for OAI/3GPP (positive = bit 0), +1.0f for Sionna (positive = bit 1).
+ * out_bytes_or_u32: [num_cbs * (K / 8)] uint8_t if VAMP_HARQ_OUT_OAI_MSB8, else
+ *   [num_cbs * ceil(k_prime / 32)] uint32_t.
+ */
+int32_t vamp_mimo_decode_nr_ldpc_harq_slot(
+    const VampMimoHandle* handle,
+    uint32_t bg_id,
+    uint32_t z,
+    uint32_t k_prime,
+    uint32_t num_cbs,
+    uint32_t first_r_e2,
+    uint32_t e1,
+    uint32_t e2,
+    uint32_t q_m,
+    uint32_t rv_index,
+    uint32_t tbs_lbrm,
+    uint32_t harq_pid,
+    uint32_t clear_harq,
+    const int16_t* in_f_i16,
+    float sign_scale,
+    float llr_scale,
+    uint32_t max_iters,
+    float norm_factor,
+    uint32_t crc_type,
+    uint32_t flags,
+    void* out_bytes_or_u32,
+    uint8_t* out_crc_pass,
+    uint32_t* out_passed_cbs,
     double* out_compute_ms
 );
 

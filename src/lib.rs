@@ -9,6 +9,7 @@ pub mod ep_jit;
 pub mod ffi;
 pub mod gpu;
 pub mod ldpc;
+pub mod nr_harq;
 pub mod nr_ldpc;
 pub mod nr_ldpc_jit;
 mod nr_ldpc_jit_vec2;

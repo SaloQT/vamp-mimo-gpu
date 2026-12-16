@@ -271,6 +271,7 @@ class GpuPhyEngine:
         c_u32_p = ctypes.POINTER(ctypes.c_uint32)
         c_u8_p = ctypes.POINTER(ctypes.c_uint8)
         c_i8_p = ctypes.POINTER(ctypes.c_int8)
+        c_i16_p = ctypes.POINTER(ctypes.c_int16)
         c_f64_p = ctypes.POINTER(ctypes.c_double)
 
         self._lib.vamp_mimo_create.argtypes = []
@@ -369,6 +370,34 @@ class GpuPhyEngine:
             c_f64_p,
         ]
         self._lib.vamp_mimo_decode_nr_ldpc_i8_packed.restype = ctypes.c_int32
+
+        self._lib.vamp_mimo_decode_nr_ldpc_harq_slot.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            c_i16_p,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_uint32,
+            ctypes.c_float,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            c_u8_p,
+            c_u32_p,
+            c_f64_p,
+        ]
+        self._lib.vamp_mimo_decode_nr_ldpc_harq_slot.restype = ctypes.c_int32
 
         self._lib.vamp_mimo_estimate_channel_ofdm.argtypes = [
             ctypes.c_void_p,
@@ -714,6 +743,89 @@ class GpuPhyEngine:
         words_shaped = out_words.reshape(*orig_shape[:-1], words_per_cw)
         conv_shaped = out_conv.astype(bool).reshape(orig_shape[:-1])
         return words_shaped, conv_shaped, float(compute_ms.value)
+
+    def decode_nr_ldpc_harq_slot(
+        self,
+        in_f_i16: np.ndarray,
+        bg: str,
+        z: int,
+        k_prime: int,
+        num_cbs: int,
+        e1: int,
+        q_m: int = 2,
+        rv_index: int = 0,
+        harq_pid: int = 0,
+        clear_harq: bool = True,
+        first_r_e2: Optional[int] = None,
+        e2: Optional[int] = None,
+        tbs_lbrm: int = 0,
+        sign_scale: float = 1.0,
+        llr_scale: float = 0.25,
+        max_iters: int = 12,
+        norm_factor: float = 0.75,
+        crc_type: str = "crc24b",
+        oai_msb_bytes: bool = False,
+        zero_failed_cb: bool = False,
+    ) -> Tuple[np.ndarray, np.ndarray, float]:
+        """Run fused 1-submit GPU 3GPP TS 38.212 HARQ slot decode:
+        Bit De-Interleave -> Circular-Buffer RV0-RV3 HARQ Combining -> JIT QC-LDPC -> GPU CRC-24A/B/16.
+
+        Returns `(out_data, crc_pass_bool [num_cbs], compute_ms)` where `out_data` is
+        `(num_cbs, K/8)` `uint8` MSB-first bytes if `oai_msb_bytes=True`, else
+        `(num_cbs, ceil(k_prime/32))` `uint32` LSB-first words.
+        """
+        bg_map = {"bg1": 1, "1": 1, "bg2": 2, "2": 2}
+        bg_id = bg_map.get(str(bg).lower())
+        if bg_id is None:
+            raise ValueError(f"bg must be 'bg1' or 'bg2', got {bg!r}")
+        crc_map = {"none": 0, "crc24a": 1, "24a": 1, "crc24b": 2, "24b": 2, "crc16": 3, "16": 3}
+        crc_id = crc_map.get(str(crc_type).lower())
+        if crc_id is None:
+            raise ValueError(f"Unsupported crc_type {crc_type!r}")
+        r_e2 = int(num_cbs if first_r_e2 is None else first_r_e2)
+        e2_val = int(e1 if e2 is None else e2)
+        arr = np.ascontiguousarray(in_f_i16, dtype=np.int16).ravel()
+        flags = (1 if oai_msb_bytes else 0) | (2 if zero_failed_cb else 0)
+
+        if oai_msb_bytes:
+            k_full = (22 if bg_id == 1 else 10) * int(z)
+            out_arr = np.empty((int(num_cbs), k_full // 8), dtype=np.uint8)
+        else:
+            words_per_cb = (int(k_prime) + 31) // 32
+            out_arr = np.empty((int(num_cbs), words_per_cb), dtype=np.uint32)
+        out_pass = np.empty(int(num_cbs), dtype=np.uint8)
+        passed_cnt = ctypes.c_uint32(0)
+        compute_ms = ctypes.c_double(0.0)
+
+        rc = self._lib.vamp_mimo_decode_nr_ldpc_harq_slot(
+            self._handle,
+            bg_id,
+            int(z),
+            int(k_prime),
+            int(num_cbs),
+            r_e2,
+            int(e1),
+            e2_val,
+            int(q_m),
+            int(rv_index),
+            int(tbs_lbrm),
+            int(harq_pid),
+            1 if clear_harq else 0,
+            arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int16)),
+            ctypes.c_float(float(sign_scale)),
+            ctypes.c_float(float(llr_scale)),
+            int(max_iters),
+            ctypes.c_float(float(norm_factor)),
+            crc_id,
+            flags,
+            ctypes.c_void_p(out_arr.ctypes.data),
+            out_pass.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            ctypes.byref(passed_cnt),
+            ctypes.byref(compute_ms),
+        )
+        if rc != 0:
+            raise RuntimeError(f"vamp_mimo_decode_nr_ldpc_harq_slot failed with code {rc}")
+        return out_arr, out_pass.astype(bool), float(compute_ms.value)
 
     def estimate_ofdm_channel(
         self,
